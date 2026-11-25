@@ -240,6 +240,170 @@ div[data-testid="stButton"].st-key-step_nav_3 button[kind="secondary"]:hover {
     background: rgba(239, 68, 68, 0.1);
     border: 1px solid rgba(239, 68, 68, 0.35);
 }
+.fit-skill-pill.listed {
+    background: rgba(245, 158, 11, 0.09);
+    border: 1px solid rgba(245, 158, 11, 0.38);
+    color: #fde68a;
+}
+.fit-skill-pill.partial {
+    background: rgba(56, 189, 248, 0.08);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+}
+.fit-skill-tag {
+    font-size: 10px;
+    font-weight: 700;
+    opacity: 0.85;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+}
+.fit-confidence-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    margin-bottom: 6px;
+}
+.fit-confidence-pill.high {
+    background: rgba(0, 200, 117, 0.12);
+    border: 1px solid rgba(0, 200, 117, 0.32);
+    color: #34d399;
+}
+.fit-confidence-pill.medium {
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fbbf24;
+}
+.fit-confidence-pill.low {
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    color: #f87171;
+}
+.fit-eligibility-banner {
+    border-radius: 10px;
+    padding: 12px 15px;
+    margin: 0 0 18px 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+}
+.fit-eligibility-banner.ineligible {
+    background: rgba(239, 68, 68, 0.08);
+    border: 1px solid rgba(239, 68, 68, 0.42);
+    color: #fecaca;
+}
+.fit-eligibility-banner.unverified {
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    color: #fde68a;
+}
+.fit-elig-title {
+    font-size: 13px;
+    font-weight: 800;
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.fit-elig-list {
+    margin: 4px 0 0 0;
+    padding-left: 16px;
+}
+.fit-elig-list li {
+    margin-bottom: 3px;
+}
+.fit-dimensions-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+    gap: 12px;
+    margin: 0 0 18px 0;
+    width: 100%;
+}
+.fit-dim-card {
+    background: #101725;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 12px 14px;
+    min-width: 0;
+}
+.fit-dim-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 7px;
+}
+.fit-dim-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #e2e8f0;
+    min-width: 0;
+}
+.fit-dim-score {
+    font-size: 14px;
+    font-weight: 800;
+    flex-shrink: 0;
+}
+.fit-dim-score.good { color: #00c875; }
+.fit-dim-score.mid { color: #fbbf24; }
+.fit-dim-score.low { color: #f87171; }
+.fit-dim-score.na { color: #64748b; }
+.fit-dim-bar-track {
+    width: 100%;
+    height: 5px;
+    background: #1b2436;
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 8px;
+}
+.fit-dim-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+}
+.fit-dim-desc {
+    font-size: 11.5px;
+    color: #94a3b8;
+    line-height: 1.38;
+    word-wrap: break-word;
+}
+.fit-insights-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+    margin-top: 16px;
+    width: 100%;
+}
+.fit-insight-card {
+    background: #101725;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 14px 16px;
+    min-width: 0;
+}
+.fit-insight-title {
+    font-size: 13px;
+    font-weight: 750;
+    color: #f8fafc;
+    margin-bottom: 8px;
+}
+.fit-insight-item {
+    font-size: 12px;
+    color: #cbd5e1;
+    line-height: 1.42;
+    margin-bottom: 5px;
+}
+.fit-req-row {
+    background: #0d121c;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    font-size: 12.5px;
+    color: #cbd5e1;
+}
 .fit-missing-advice {
     font-size: 12px;
     color: #8892b0;
@@ -257,7 +421,9 @@ div[data-testid="stButton"].st-key-step_nav_3 button[kind="secondary"]:hover {
         justify-content: flex-start !important;
         width: 100% !important;
     }
-    .fit-skills-grid {
+    .fit-skills-grid,
+    .fit-dimensions-grid,
+    .fit-insights-grid {
         grid-template-columns: 1fr !important;
     }
 }

@@ -16,12 +16,24 @@ from concurrent.futures import ThreadPoolExecutor
 import requests
 
 try:
-    from core.url_utils import normalize_url, sanitize_url
+    from core.url_utils import (
+        is_github_profile_url,
+        is_valid_project_repo_url,
+        is_valid_slot_shape,
+        normalize_url,
+        sanitize_url,
+    )
 except (ImportError, ModuleNotFoundError):
     _BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _BASE not in sys.path:
         sys.path.insert(0, _BASE)
-    from core.url_utils import normalize_url, sanitize_url
+    from core.url_utils import (
+        is_github_profile_url,
+        is_valid_project_repo_url,
+        is_valid_slot_shape,
+        normalize_url,
+        sanitize_url,
+    )
 
 BLOCKED_DOMAINS = (
     "linkedin.com", "instagram.com", "facebook.com", "twitter.com", "x.com"
@@ -89,7 +101,7 @@ def build_link_rows(profile: dict) -> list[dict]:
 
     Includes core slots (linkedin, github, portfolio), project links (repo_url, live_url,
     extra_live_urls), other_links, and unreviewed_links with reasons.
-    Missing core slots produce an empty editable row. Deduplication is done by normalize_url.
+    Only non-empty links are included as rows. Deduplication is done by normalize_url.
     """
     if not isinstance(profile, dict):
         profile = {}
@@ -99,12 +111,13 @@ def build_link_rows(profile: dict) -> list[dict]:
 
     def _add(url: str, link_type: str, belongs_to: str, source: str, reason: str = ""):
         raw = (url or "").strip()
-        if raw:
-            norm = normalize_url(raw)
-            if norm:
-                if norm in seen_norm:
-                    return
-                seen_norm.add(norm)
+        if not raw:
+            return
+        norm = normalize_url(raw)
+        if norm:
+            if norm in seen_norm:
+                return
+            seen_norm.add(norm)
         rows.append({
             "url": raw,
             "type": link_type,
@@ -114,10 +127,11 @@ def build_link_rows(profile: dict) -> list[dict]:
             "keep": True,
         })
 
-    # 1. Core Profile Slots (missing slots get an empty editable row)
+    # 1. Core Profile Slots (only non-empty slots get a row)
     for slot in ("linkedin", "github", "portfolio"):
         val = str(profile.get(slot) or "").strip()
-        _add(val, slot, "Profile", "Profile slot")
+        if val:
+            _add(val, slot, "Profile", "Profile slot")
 
     # 2. Project Links
     for prj in profile.get("projects", []) or []:
@@ -167,7 +181,7 @@ def apply_link_rows(profile: dict, rows: list[dict]) -> ApplyResult:
         profile = {}
 
     errors = []
-    # 1. Validation pass
+    # 1. Validation pass (HTTP/HTTPS sanity + strict profile vs project slot separation)
     for r in (rows or []):
         if not isinstance(r, dict):
             continue
@@ -179,6 +193,12 @@ def apply_link_rows(profile: dict, rows: list[dict]) -> ApplyResult:
         clean = sanitize_url(raw_u)
         if not clean:
             errors.append(f"Invalid URL: {raw_u}")
+            continue
+        l_type = str(r.get("type") or "").strip().lower()
+        if l_type in ("linkedin", "github", "portfolio") and not is_valid_slot_shape(l_type, clean):
+            errors.append(f"Invalid {l_type} profile URL: {raw_u}")
+        elif l_type == "repo" and not is_valid_project_repo_url(clean):
+            errors.append(f"Invalid repository URL (cannot be a profile link): {raw_u}")
 
     if errors:
         return ApplyResult(copy.deepcopy(profile), errors)
@@ -214,17 +234,18 @@ def apply_link_rows(profile: dict, rows: list[dict]) -> ApplyResult:
         belongs = str(r.get("belongs_to") or "Profile").strip()
         reason = str(r.get("reason") or r.get("source") or "unassigned").strip()
 
-        if l_type == "linkedin":
+        if l_type == "linkedin" and is_valid_slot_shape("linkedin", clean):
             updated["linkedin"] = clean
-        elif l_type == "github":
+        elif l_type == "github" and is_valid_slot_shape("github", clean):
             updated["github"] = clean
-        elif l_type == "portfolio":
+        elif l_type == "portfolio" and is_valid_slot_shape("portfolio", clean):
             updated["portfolio"] = clean
         elif l_type in ("repo", "live") or belongs in [p.get("name") for p in updated.get("projects", []) if isinstance(p, dict) and p.get("name")]:
             target_p = next((p for p in updated.get("projects", []) if isinstance(p, dict) and p.get("name") == belongs), None)
-            if target_p is not None:
+            if target_p is not None and not is_github_profile_url(clean) and "linkedin.com/" not in clean.lower():
                 if l_type == "repo":
-                    target_p["repo_url"] = clean
+                    if is_valid_project_repo_url(clean):
+                        target_p["repo_url"] = clean
                 else:
                     if not target_p.get("live_url"):
                         target_p["live_url"] = clean
@@ -239,9 +260,9 @@ def apply_link_rows(profile: dict, rows: list[dict]) -> ApplyResult:
         elif l_type == "unassigned":
             # Check if user reassigned belongs to a project
             target_p = next((p for p in updated.get("projects", []) if isinstance(p, dict) and p.get("name") == belongs), None)
-            if target_p is not None:
+            if target_p is not None and not is_github_profile_url(clean) and "linkedin.com/" not in clean.lower():
                 # Reassigned to project
-                if "github.com" in clean.lower() and not target_p.get("repo_url"):
+                if is_valid_project_repo_url(clean) and "github.com/" in clean.lower() and not target_p.get("repo_url"):
                     target_p["repo_url"] = clean
                 elif not target_p.get("live_url"):
                     target_p["live_url"] = clean
@@ -342,11 +363,12 @@ def render_link_review(profile: dict) -> dict:
     """, unsafe_allow_html=True)
 
     # Initialize or fetch rows from session state
-    cached_rows = st.session_state.get("link_review_rows")
-    if not cached_rows or st.session_state.get("_link_review_profile_hash") != id(profile):
+    if "link_review_rows" not in st.session_state or st.session_state.get("_link_review_profile_hash") != id(profile):
         cached_rows = build_link_rows(profile)
         st.session_state["link_review_rows"] = cached_rows
         st.session_state["_link_review_profile_hash"] = id(profile)
+    else:
+        cached_rows = st.session_state["link_review_rows"]
 
     # 1. Unassigned warning banner
     unassigned = [r for r in cached_rows if r.get("type") == "unassigned" and r.get("url") and r.get("keep", True)]

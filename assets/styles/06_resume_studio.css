@@ -423,6 +423,24 @@ div[data-testid="stButton"].st-key-btn_quick_pdf_library button:hover {
     border-color: rgba(255, 255, 255, 0.28) !important;
     color: #ffffff !important;
 }
+div[data-testid="stButton"].st-key-btn_quick_email_disabled button {
+    background: rgba(17, 24, 39, 0.6) !important;
+    border: 1px solid rgba(255, 255, 255, 0.08) !important;
+    color: rgba(248, 250, 252, 0.38) !important;
+    font-weight: 600 !important;
+    font-size: 13px !important;
+    min-height: 44px !important;
+    height: 44px !important;
+    border-radius: 8px !important;
+    cursor: not-allowed !important;
+    pointer-events: auto !important;
+    opacity: 0.7 !important;
+}
+div[data-testid="stButton"].st-key-btn_quick_email_disabled button:hover {
+    background: rgba(17, 24, 39, 0.6) !important;
+    border-color: rgba(255, 255, 255, 0.08) !important;
+    color: rgba(248, 250, 252, 0.38) !important;
+}
 
 /* Change template button */
 div[data-testid="stButton"].st-key-btn_s3_change_tpl {
