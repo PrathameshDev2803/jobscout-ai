@@ -20,8 +20,10 @@ from core.resume_optimizer import (
     _parse_date_point,
     build_skill_evidence_inventory,
     deduplicate_projects,
+    filter_non_confidential_projects,
     normalize_education_entries,
     normalize_experience_entries,
+    redact_confidential_resume_text,
 )
 
 # Map resume_optimizer evidence categories to Task 10 internal strength labels
@@ -67,15 +69,29 @@ def _resolve_point(pt: Optional[Tuple[int, int]], ref_date: date) -> Optional[Tu
     return pt
 
 
-def _classify_work_type(label: str, role_title: str = "") -> str:
-    low = f"{label} {role_title}".lower()
-    if re.search(r"\b(?:intern|internship|trainee|apprentice)\b", low):
+def _match_single_work_type(text: str) -> Optional[str]:
+    low = str(text or "").strip().lower()
+    if not low:
+        return None
+    has_intern = bool(re.search(r"\b(?:intern|internship|trainee|apprentice)\b", low))
+    has_free = bool(re.search(r"\b(?:freelance|contract(?:or)?|consultant)\b", low))
+    has_pt = bool(re.search(r"\b(?:part[- ]?time)\b", low))
+    has_ft = bool(re.search(r"\b(?:full[- ]?time)\b", low))
+    if has_ft and not (has_intern or has_free or has_pt):
+        return "full_time"
+    if has_intern:
         return "internship"
-    if re.search(r"\b(?:freelance|contract(?:or)?|consultant)\b", low):
+    if has_free:
         return "freelance"
-    if re.search(r"\b(?:part[- ]?time)\b", low):
+    if has_pt:
         return "part_time"
-    return "full_time"
+    if has_ft:
+        return "full_time"
+    return None
+
+
+def _classify_work_type(label: str, role_title: str = "") -> str:
+    return _match_single_work_type(label) or _match_single_work_type(role_title) or "full_time"
 
 
 def _extract_experience_segments(exp: Dict[str, Any], ref_date: date) -> List[Dict[str, Any]]:
@@ -91,7 +107,9 @@ def _extract_experience_segments(exp: Dict[str, Any], ref_date: date) -> List[Di
             continue
         sp = _resolve_point(_parse_date_point(tr.get("start_date", ""), is_end=False), ref_date)
         ep = _resolve_point(_parse_date_point(tr.get("end_date", ""), is_end=True), ref_date)
-        wtype = _classify_work_type(tr.get("employment_type", "") or emp_type, tr.get("role", "") or role)
+        tr_emp = str(tr.get("employment_type") or "").strip()
+        tr_role = str(tr.get("role") or "").strip()
+        wtype = _match_single_work_type(tr_emp) or _match_single_work_type(tr_role) or _classify_work_type(emp_type, role)
         segments.append({"start": sp, "end": ep, "work_type": wtype})
     if segments:
         return segments
@@ -239,7 +257,7 @@ def build_candidate_evidence_profile(
     """Build the unified canonical candidate evidence profile without mutating input."""
     p = profile if isinstance(profile, dict) else {}
     ref_date = reference_date or date.today()
-    resume_text = str(p.get("resume_text") or "")
+    resume_text = redact_confidential_resume_text(str(p.get("resume_text") or ""), p)
     fallback_parsed = _fallback_parse_resume_sections(resume_text)
 
     # 1. Unified Skill Evidence Inventory (reusing resume_optimizer + extending cross-domain)
@@ -257,14 +275,17 @@ def build_candidate_evidence_profile(
             "facet": cfac or entry.get("facet", "tools"),
             "evidence_strength": strength,
             "is_demonstrated": strength in ("Strong", "Moderate"),
+            "skill_level": entry.get("skill_level") or "unrated",
         }
 
-    # Scan experience, projects, education, and safe skills for extended domain tokens
+    # Scan experience, non-confidential projects, education, and safe skills for extended domain tokens
     clean_exps = normalize_experience_entries(
         [e for e in (p.get("experience") or []) if isinstance(e, dict)],
         sort_reverse_chrono=True,
     )
-    clean_projs = deduplicate_projects([pr for pr in (p.get("projects") or []) if isinstance(pr, dict)])
+    clean_projs = deduplicate_projects(
+        filter_non_confidential_projects([pr for pr in (p.get("projects") or []) if isinstance(pr, dict)], p)
+    )
     raw_edu = [e for e in (p.get("education") or []) if isinstance(e, dict)]
     if not raw_edu and fallback_parsed["education"]:
         raw_edu = fallback_parsed["education"]
@@ -286,6 +307,7 @@ def build_candidate_evidence_profile(
                 "evidence_strength": strength,
                 "is_demonstrated": strength in ("Strong", "Moderate"),
                 "sources": [{"category": ev_type, "source": src_name, "detail": detail}],
+                "skill_level": "unrated",
                 "proficiency_note": "",
             }
             return

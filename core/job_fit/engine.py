@@ -5,8 +5,14 @@ from typing import Any, Callable, Dict, List, Optional
 from core.job_fit.candidate_evidence import build_candidate_evidence_profile
 from core.job_fit.eligibility import evaluate_hard_eligibility
 from core.job_fit.jd_extractor import extract_structured_jd
+from core.job_fit.knockout import (
+    LOW_ODDS_HONEST_NOTE,
+    analyze_requirements_with_ai,
+    build_experience_gap_info,
+    compute_knockouts,
+)
 from core.job_fit.requirement_mapper import map_requirements_to_evidence
-from core.job_fit.scoring import compute_fit_scores
+from core.job_fit.scoring import assess_junior_secondary_gaps, compute_fit_scores
 
 
 def evaluate_job_fit(
@@ -17,6 +23,7 @@ def evaluate_job_fit(
     ai_caller: Optional[Callable[[str], Optional[str]]] = None,
     weights: Optional[Dict[str, float]] = None,
     reference_date: Optional[date] = None,
+    knockout_score_cap: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run the full 5-dimensional job-fit pipeline and return structured + legacy-compatible output."""
     j = job or {}
@@ -30,23 +37,43 @@ def evaluate_job_fit(
         experience_raw=j.get("experience_raw") or "",
         extracted_skills=j.get("extracted_skills") or j.get("skills"),
         extracted_responsibilities=j.get("extracted_responsibilities"),
-        use_ai=use_ai,
-        ai_caller=ai_caller,
+        use_ai=False,
+        ai_caller=None,
     )
     candidate_profile = build_candidate_evidence_profile(p, reference_date=reference_date)
     mapped = map_requirements_to_evidence(
         structured_jd,
         candidate_profile,
-        use_ai=use_ai,
-        ai_caller=ai_caller,
+        use_ai=False,
+        ai_caller=None,
     )
     eligibility = evaluate_hard_eligibility(structured_jd, candidate_profile)
+    junior_preview = assess_junior_secondary_gaps(
+        structured_jd, mapped["skill_assessments"], candidate_profile
+    )
+    secondary_flags = set(junior_preview.get("flagged_secondary_skills") or [])
+    req_analysis_res = analyze_requirements_with_ai(
+        structured_jd,
+        candidate_profile,
+        p,
+        mapped,
+        use_ai=use_ai,
+        ai_caller=ai_caller,
+        secondary_flags=secondary_flags,
+    )
+    requirements_analysis = req_analysis_res["requirements"]
+    knockouts = compute_knockouts(requirements_analysis, secondary_flags=secondary_flags)
+    experience_gap = build_experience_gap_info(
+        structured_jd, candidate_profile, jd_raw_exp=str(j.get("experience_raw") or "")
+    )
     scored = compute_fit_scores(
         structured_jd,
         candidate_profile,
         mapped,
         eligibility,
         weights=weights,
+        knockouts=knockouts,
+        knockout_score_cap=knockout_score_cap,
     )
 
     # Derive legacy-compatible fields cleanly from requirement assessments
@@ -93,6 +120,11 @@ def evaluate_job_fit(
     exp_ok = (exp_check["status"] != "Not satisfied") if exp_check else True
     exp_detail = scored["dimensions"]["experience_alignment"].get("explanation") or "not specified"
 
+    from core.claims_validator import build_skill_allowlist, compute_gap_skills
+
+    allowlist = build_skill_allowlist(p)
+    gap_skills = compute_gap_skills(structured_jd, allowlist, structured_jd=structured_jd, job=j)
+
     return {
         # Legacy-compatible keys consumed by app.py / tests
         "eligible": eligible,
@@ -107,7 +139,8 @@ def evaluate_job_fit(
         "matched_skills": matched_skills,
         "partial_skills": partial_skills,
         "listed_only_skills": listed_only_skills,
-        "missing_core_skills": missing_core_skills,
+        "missing_core_skills": gap_skills or missing_core_skills,
+        "gap_skills": gap_skills,
         "tiers": tiers,
         "rejection_reasons": [
             f"{c['condition']}: {c['explanation']}"
@@ -116,13 +149,23 @@ def evaluate_job_fit(
 
         # V2 multi-dimensional evidence-based assessment payload
         "overall_score": overall_score,
+        "uncapped_score": scored.get("uncapped_score", overall_score),
+        "score_capped_by_knockout": bool(scored.get("score_capped_by_knockout", False)),
+        "knockout_score_cap": scored.get("knockout_score_cap"),
         "fit_tier": scored["fit_tier"],
+        "requirements_analysis": requirements_analysis,
+        "knockouts": knockouts,
+        "knockout_note": LOW_ODDS_HONEST_NOTE if knockouts else "",
+        "experience_gap": experience_gap,
+        "ai_requirements_meta": req_analysis_res["meta"],
         "dimensions": scored["dimensions"],
         "eligibility": eligibility,
         "confidence": scored["confidence"],
         "requirement_assessments": mapped["assessments"],
         "explanations": scored["explanations"],
         "tailoring_guidance": scored["tailoring_guidance"],
+        "flagged_secondary_skills": scored.get("flagged_secondary_skills") or [],
+        "junior_role_advisory": scored.get("junior_role_advisory") or "",
         "methodology": scored["methodology"],
         "structured_jd": structured_jd,
         "candidate_evidence_summary": {

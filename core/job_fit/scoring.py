@@ -1,6 +1,9 @@
 """Transparent 5-dimensional scoring, adaptive weighting, confidence & explainability."""
 import copy
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from core.job_fit.knockout import DEFAULT_KNOCKOUT_SCORE_CAP, resolve_knockout_score_cap
+from core.job_fit.skill_relations import extract_skills_from_text_v2, normalize_skill_v2
 
 METHODOLOGY_VERSION = "2.0.0"
 
@@ -61,7 +64,140 @@ def _compute_adaptive_weights(
     return {k: round(v / total, 4) for k, v in w.items()}
 
 
-def _score_skill_dimension(skill_assessments: List[Dict[str, Any]]) -> Dict[str, Any]:
+def assess_junior_secondary_gaps(
+    structured_jd: Dict[str, Any],
+    skill_assessments: List[Dict[str, Any]],
+    candidate_profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Identify when a reasonable junior role is only missing secondary technologies so it is flagged, not rejected."""
+    jd = structured_jd or {}
+    seniority = jd.get("seniority_level") or "unspecified"
+    exp_req = jd.get("experience_requirement") or {}
+    min_yrs = exp_req.get("min_years")
+    role_family = jd.get("role_family") or "general"
+    is_junior_role = (
+        seniority in ("intern", "entry_junior")
+        or (min_yrs is not None and min_yrs <= 2.0 and seniority not in ("senior", "lead_staff"))
+    )
+
+    if not is_junior_role or not skill_assessments:
+        return {
+            "is_junior_role": is_junior_role,
+            "has_core_alignment": False,
+            "only_secondary_missing": False,
+            "secondary_req_ids": set(),
+            "flagged_secondary_skills": [],
+            "missing_core_skills": [],
+            "advisory": "",
+        }
+
+    title_skill_keys: Set[str] = {
+        ck for ck, _, _ in extract_skills_from_text_v2(str(jd.get("job_title") or ""))
+    }
+    req_by_id: Dict[str, Dict[str, Any]] = {
+        r.get("req_id", ""): r for r in (jd.get("requirements") or []) if r.get("req_id")
+    }
+
+    core_items: List[Dict[str, Any]] = []
+    secondary_items: List[Dict[str, Any]] = []
+
+    for a in skill_assessments:
+        rid = a.get("req_id") or ""
+        req_meta = req_by_id.get(rid) or {}
+        rk, _, facet = normalize_skill_v2(a.get("requirement") or "")
+        src_sec = req_meta.get("source_section") or ""
+        tier = a.get("tier") or req_meta.get("tier") or "important"
+        is_title_skill = bool(rk and rk in title_skill_keys)
+
+        is_secondary = False
+        if not is_title_skill:
+            if tier == "preferred" or a.get("mandatory_or_preferred") == "preferred":
+                is_secondary = True
+            elif facet in ("cloud_devops", "tools", "concepts") and role_family not in ("devops_cloud", "qa_testing"):
+                is_secondary = True
+            elif src_sec in ("body", "responsibilities", "extracted_skills") and facet not in ("backend", "frontend", "data_ai"):
+                is_secondary = True
+
+        if is_secondary:
+            secondary_items.append(a)
+        else:
+            core_items.append(a)
+
+    # Also treat non-title secondary frameworks/caches as secondary once the candidate clearly hits core stack
+    matched_core = [
+        a for a in core_items
+        if a.get("match_classification") in ("exact", "mention_only", "closely_related")
+    ]
+    exact_core = [
+        a for a in core_items
+        if a.get("match_classification") in ("exact", "mention_only")
+    ]
+    # If core has e.g. PHP+MySQL+JS+HTML+CSS matched and 1-2 non-title secondary DB/framework siblings (Redis/GraphQL/etc.)
+    # are missing, keep primary/title skills in core and move non-title auxiliary missing items to secondary
+    if len(exact_core) >= 2:
+        refined_core: List[Dict[str, Any]] = []
+        for a in core_items:
+            rk, _, facet = normalize_skill_v2(a.get("requirement") or "")
+            is_title_skill = bool(rk and rk in title_skill_keys)
+            if (
+                not is_title_skill
+                and a.get("match_classification") in ("missing", "transferable")
+                and len(exact_core) >= len(core_items) / 2.0
+                and rk in {"redis", "graphql", "typescript", "nextjs", "laravel", "mongodb", "sqlite", "redux", "sass"}
+            ):
+                secondary_items.append(a)
+            else:
+                refined_core.append(a)
+        core_items = refined_core
+        matched_core = [
+            a for a in core_items
+            if a.get("match_classification") in ("exact", "mention_only", "closely_related")
+        ]
+        exact_core = [
+            a for a in core_items
+            if a.get("match_classification") in ("exact", "mention_only")
+        ]
+
+    if core_items:
+        has_core_alignment = bool(exact_core) and (len(matched_core) / len(core_items) >= 0.5)
+    else:
+        has_core_alignment = any(
+            a.get("match_classification") in ("exact", "mention_only") for a in skill_assessments
+        )
+
+    missing_core = [
+        a["requirement"] for a in core_items if a.get("match_classification") == "missing"
+    ]
+    flagged_secondary = (
+        [
+            a["requirement"]
+            for a in secondary_items
+            if a.get("match_classification") in ("missing", "transferable")
+        ]
+        if (is_junior_role and has_core_alignment and not missing_core)
+        else []
+    )
+    only_secondary_missing = bool(is_junior_role and has_core_alignment and flagged_secondary and not missing_core)
+    advisory = (
+        f"Reasonable junior role: core stack aligns; missing secondary technologies flagged (not rejected): {', '.join(flagged_secondary)}."
+        if only_secondary_missing
+        else ""
+    )
+    return {
+        "is_junior_role": is_junior_role,
+        "has_core_alignment": has_core_alignment,
+        "only_secondary_missing": only_secondary_missing,
+        "secondary_req_ids": {a.get("req_id") for a in secondary_items if a.get("req_id")},
+        "flagged_secondary_skills": flagged_secondary,
+        "missing_core_skills": missing_core,
+        "advisory": advisory,
+    }
+
+
+def _score_skill_dimension(
+    skill_assessments: List[Dict[str, Any]],
+    junior_gap_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     if not skill_assessments:
         return {
             "score": None,
@@ -71,11 +207,25 @@ def _score_skill_dimension(skill_assessments: List[Dict[str, Any]]) -> Dict[str,
             "explanation": "No explicit technical or domain skills were extracted from the job description.",
         }
 
-    total_w = sum(a["importance"] for a in skill_assessments) or 1.0
-    earned = sum(a["importance"] * a["skill_credit"] for a in skill_assessments)
+    j_info = junior_gap_info or {}
+    only_sec = bool(j_info.get("only_secondary_missing"))
+    sec_ids: Set[str] = set(j_info.get("secondary_req_ids") or set())
+
+    def _eff_weight(a: Dict[str, Any]) -> float:
+        w = float(a["importance"])
+        if only_sec and a.get("req_id") in sec_ids and a.get("match_classification") in ("missing", "transferable"):
+            return w * 0.35
+        return w
+
+    total_w = sum(_eff_weight(a) for a in skill_assessments) or 1.0
+    earned = sum(_eff_weight(a) * a["skill_credit"] for a in skill_assessments)
     raw_score = 100.0 * earned / total_w
 
-    mand_items = [a for a in skill_assessments if a["mandatory_or_preferred"] == "mandatory"]
+    mand_items = [
+        a for a in skill_assessments
+        if a["mandatory_or_preferred"] == "mandatory"
+        and not (only_sec and a.get("req_id") in sec_ids)
+    ]
     if mand_items:
         mand_earned = sum(a["skill_credit"] for a in mand_items) / len(mand_items)
         if mand_earned < 0.5:
@@ -489,6 +639,7 @@ def _build_explanations_and_recommendations(
     mapped: Dict[str, Any],
     dimensions: Dict[str, Dict[str, Any]],
     eligibility: Dict[str, Any],
+    junior_gap_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     assessments = mapped["assessments"]
     strong_matches: List[Dict[str, str]] = []
@@ -583,12 +734,15 @@ def _build_explanations_and_recommendations(
         ranked_projects.append((len(pr_skills & jd_req_keys), len(pr.get("bullets") or []), pr.get("name", "")))
     ranked_projects.sort(reverse=True)
 
+    j_info = junior_gap_info or {}
     explanations = {
         "strong_matches": strong_matches[:10],
         "partial_matches": partial_matches[:10],
         "missing_or_unsupported": missing_or_unsupported[:12],
         "transferable_strengths": transferable_strengths[:8],
         "eligibility_warnings": eligibility.get("warnings") or [],
+        "secondary_technology_flags": list(j_info.get("flagged_secondary_skills") or []),
+        "junior_role_advisory": j_info.get("advisory") or "",
         "improvement_priorities": {
             "resume_presentation": list(dict.fromkeys(presentation_improvements))[:6],
             "skill_and_experience_gaps": list(dict.fromkeys(genuine_gaps))[:6],
@@ -600,6 +754,8 @@ def _build_explanations_and_recommendations(
         "strongest_skill_evidence": [m["requirement"] for m in strong_matches if m["category"] == "skill"][:8],
         "responsibilities_to_emphasize": [m["requirement"] for m in (strong_matches + partial_matches) if m["category"] == "responsibility"][:6],
         "weak_or_missing_requirements": [m["requirement"] for m in missing_or_unsupported][:8],
+        "flagged_secondary_skills": list(j_info.get("flagged_secondary_skills") or []),
+        "junior_role_advisory": j_info.get("advisory") or "",
         "relevant_education": [
             f"{e.get('degree', '')} ({e.get('completion_status', '')})".strip()
             for e in (candidate_profile.get("education") or [])
@@ -617,9 +773,14 @@ def compute_fit_scores(
     eligibility: Dict[str, Any],
     *,
     weights: Optional[Dict[str, float]] = None,
+    knockouts: Optional[List[str]] = None,
+    knockout_score_cap: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Compute independent 5D scores, weighted overall score, confidence, and explanations."""
-    skill_dim = _score_skill_dimension(mapped["skill_assessments"])
+    junior_gap_info = assess_junior_secondary_gaps(
+        structured_jd, mapped["skill_assessments"], candidate_profile
+    )
+    skill_dim = _score_skill_dimension(mapped["skill_assessments"], junior_gap_info=junior_gap_info)
     evid_dim = _score_evidence_dimension(mapped["assessments"], candidate_profile)
     exp_dim = _score_experience_dimension(structured_jd, candidate_profile, mapped["skill_assessments"])
     resp_dim = _score_responsibility_dimension(mapped["responsibility_assessments"])
@@ -643,19 +804,25 @@ def compute_fit_scores(
             for k in configured_w
         }
         overall_raw = sum(active_dims[k] * effective_w[k] for k in active_dims)
-        overall_score = int(round(max(0.0, min(100.0, overall_raw))))
+        uncapped_score = int(round(max(0.0, min(100.0, overall_raw))))
     else:
         effective_w = {k: 0.0 for k in configured_w}
-        overall_score = 35 if candidate_profile["data_quality"]["has_structured_experience"] else 0
+        uncapped_score = 35 if candidate_profile["data_quality"]["has_structured_experience"] else 0
+
+    eff_cap = resolve_knockout_score_cap(candidate_profile.get("raw_profile"), knockout_score_cap)
+    has_knockout = bool(knockouts)
+    overall_score = min(uncapped_score, eff_cap) if has_knockout else uncapped_score
+    score_capped_by_knockout = bool(has_knockout and uncapped_score > eff_cap)
 
     confidence = _compute_confidence(structured_jd, candidate_profile, dimensions, eligibility)
     explanations, tailoring_guidance = _build_explanations_and_recommendations(
-        structured_jd, candidate_profile, mapped, dimensions, eligibility
+        structured_jd, candidate_profile, mapped, dimensions, eligibility, junior_gap_info=junior_gap_info
     )
 
-    if overall_score >= 65 and not (skill_dim.get("score") is not None and skill_dim["score"] < 45):
+    only_sec_missing = bool(junior_gap_info.get("only_secondary_missing"))
+    if not has_knockout and overall_score >= 65 and (only_sec_missing or not (skill_dim.get("score") is not None and skill_dim["score"] < 45)):
         fit_tier = "Strong fit"
-    elif overall_score >= 40:
+    elif overall_score >= 40 or (only_sec_missing and eligibility.get("eligible", True)):
         fit_tier = "Possible fit"
     else:
         fit_tier = "Weak fit"
@@ -669,11 +836,16 @@ def compute_fit_scores(
 
     return {
         "overall_score": overall_score,
+        "uncapped_score": uncapped_score,
+        "score_capped_by_knockout": score_capped_by_knockout,
+        "knockout_score_cap": eff_cap,
         "fit_tier": fit_tier,
         "dimensions": dimensions,
         "confidence": confidence,
         "explanations": explanations,
         "tailoring_guidance": tailoring_guidance,
+        "flagged_secondary_skills": list(junior_gap_info.get("flagged_secondary_skills") or []),
+        "junior_role_advisory": junior_gap_info.get("advisory") or "",
         "methodology": {
             "version": METHODOLOGY_VERSION,
             "weights_configured": configured_w,

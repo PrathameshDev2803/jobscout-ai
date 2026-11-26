@@ -15,13 +15,14 @@ import html
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 try:
     from core.url_utils import (
         normalize_contact_info,
         normalize_url,
         sanitize_project_links,
+        sync_profile_links_from_records,
     )
 except (ImportError, ModuleNotFoundError):
     _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,7 +32,20 @@ except (ImportError, ModuleNotFoundError):
         normalize_contact_info,
         normalize_url,
         sanitize_project_links,
+        sync_profile_links_from_records,
     )
+
+
+def _eg():
+    import core.experience_generator as eg
+
+    return eg
+
+
+def _bl():
+    import core.bullet_linter as bl
+
+    return bl
 
 
 # -----------------------------------------------------------------------------
@@ -502,9 +516,231 @@ def _clean_project_stack_and_status(
     return clean_stack, ordered, status
 
 
+_DEPLOY_CLAIM_SENTENCE_RE = re.compile(
+    r"\b(?:currently\s+|previously\s+)?deployed(?:\s+(?:on|at|to)\s+[^\s,;.]+)?\b"
+    r"|\bnot\s+deployed\b"
+    r"|\blive\s+(?:at|on|url|demo|deployment)\b(?:\s+[^\s,;.]+)?",
+    re.I,
+)
+
+
+def sanitize_project_deployment_claims(
+    proj: Dict[str, Any],
+    *,
+    live_verified: bool = False,
+) -> Dict[str, Any]:
+    """Never claim a project is 'deployed' or 'live' unless live link verification passed."""
+    out = copy.deepcopy(proj) if isinstance(proj, dict) else {}
+    live_u = str(out.get("live_url") or out.get("demo_url") or "").strip()
+    if live_verified and live_u:
+        return out
+
+    status_val = str(out.get("status") or "").strip()
+    if status_val and re.search(
+        r"\b(?:deployed|live|previously\s+deployed|not\s+deployed|hosted|production)\b",
+        status_val,
+        re.I,
+    ):
+        out["status"] = ""
+
+    stack_val = str(out.get("stack") or "").strip()
+    if stack_val:
+        stack_val = _PROJ_STACK_NOISE_RE.sub(" ", stack_val)
+        stack_val = re.sub(r"\b(?:deployed|live)\b", " ", stack_val, flags=re.I)
+        stack_val = re.sub(r"\s{2,}", " ", stack_val)
+        stack_val = re.sub(r"[,\s|/+–—-]+$", "", stack_val).strip(" ,|/+–—-")
+        out["stack"] = stack_val
+
+    for list_key in ("bullets", "description", "contributions"):
+        items = out.get(list_key)
+        if not isinstance(items, list):
+            continue
+        cleaned_items: List[str] = []
+        for item in items:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            if _DEPLOY_CLAIM_SENTENCE_RE.search(s):
+                s = _DEPLOY_CLAIM_SENTENCE_RE.sub("", s)
+                s = re.sub(r"\(\s*\)", "", s)
+                s = re.sub(r"\s{2,}", " ", s).strip(" ,;|-–—")
+                if s and not s.endswith("."):
+                    s += "."
+            if s and len(s.split()) >= 3:
+                cleaned_items.append(s)
+        out[list_key] = cleaned_items
+
+    return out
+
+
+_CONFIDENTIAL_MARKER_RE = re.compile(
+    r"\b(?:confidential(?:\s+client)?|client\s+confidential|under\s+nda|nda[- ]protected|"
+    r"do\s+not\s+(?:name|include|disclose)|intentionally\s+excluded)\b",
+    re.I,
+)
+_CONFIDENTIAL_SEC_HDR_RE = re.compile(
+    r"(?im)^[ \t]*(?:\d+[\.\)]\s*)?(?:client\s*/?\s*company\s+project\s+confidentiality|"
+    r"confidentiality|ai\s+job-agent\s+rules|jd-tailored\s+resume\s+strategy)[ \t]*[:\-–—]?[ \t]*$"
+)
+_OTHER_MAJOR_SEC_HDR_RE = re.compile(
+    r"(?im)^[ \t]*(?:\d+[\.\)]\s*)?(?:identity|education|current\s+professional\s+experience|"
+    r"professional\s+experience|work\s+experience|experience|verified\s+skill\s+hierarchy|"
+    r"technical\s+skills|skills|personal\s+project|selected\s+projects|projects|"
+    r"career\s*(?:&|and)?\s*job\s+preferences|candidate\s+summary|online\s+profiles)\b"
+)
+
+
+def extract_confidential_terms(profile: Optional[Dict[str, Any]]) -> Set[str]:
+    """Extract explicit confidential client/project identifiers declared in the profile."""
+    p = profile if isinstance(profile, dict) else {}
+    terms: Set[str] = set()
+
+    for key in ("confidential_projects", "confidential_clients"):
+        val = p.get(key)
+        items = val if isinstance(val, (list, tuple, set)) else (
+            [x.strip() for x in re.split(r"[,;\n|]", str(val or "")) if x.strip()] if val else []
+        )
+        for item in items:
+            s = str(item or "").strip()
+            if len(s) >= 3:
+                terms.add(s.lower())
+
+    for prj in (p.get("projects") or []):
+        if isinstance(prj, dict) and is_confidential_project(prj):
+            nm = str(prj.get("name") or "").strip()
+            if len(nm) >= 4:
+                terms.add(nm.lower())
+                stem = re.split(r"\s*[—–\-:]\s*", nm, maxsplit=1)[0].strip()
+                if len(stem) >= 4:
+                    terms.add(stem.lower())
+            cl = str(prj.get("client") or prj.get("client_name") or "").strip()
+            if len(cl) >= 3:
+                terms.add(cl.lower())
+
+    rt = str(p.get("resume_text") or "")
+    if rt:
+        lines = rt.replace("\r\n", "\n").splitlines()
+        in_conf = False
+        conf_lines: List[str] = []
+        for raw_ln in lines:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if re.match(r"^(?:\d+[\.\)]\s*)?(?:client\s*/?\s*company\s+project\s+)?confidentiality\b", ln, re.I):
+                in_conf = True
+                continue
+            if in_conf:
+                if _OTHER_MAJOR_SEC_HDR_RE.match(ln) or re.match(r"^\d+[\.\)]\s+\w", ln):
+                    in_conf = False
+                    continue
+                conf_lines.append(ln)
+        conf_blob = " ".join(conf_lines)
+        if conf_blob:
+            for dom in re.findall(r"\b[a-z0-9][a-z0-9\-]{1,}\.(?:health|com|io|org|net|co|in|app|ai|dev)\b", conf_blob, re.I):
+                terms.add(dom.lower())
+            for m in re.finditer(
+                r"\b(?:including|such\s+as|e\.g\.|namely|excluding)\s+([A-Z0-9][A-Za-z0-9._\-]+(?:\s+[A-Z0-9][A-Za-z0-9._\-]+){0,2})",
+                conf_blob,
+            ):
+                cand = m.group(1).strip(" .,;:")
+                if len(cand) >= 3 and cand.lower() not in {"client", "projects", "company"}:
+                    terms.add(cand.lower())
+
+    return terms
+
+
+def is_confidential_project(proj: Any, confidential_terms: Optional[Set[str]] = None) -> bool:
+    """Return True if a project entry is flagged confidential/NDA or matches declared confidential terms."""
+    if not isinstance(proj, dict):
+        return False
+    if proj.get("confidential") or proj.get("is_confidential") or proj.get("nda"):
+        return True
+    vis = str(proj.get("visibility") or "").strip().lower()
+    if vis in {"confidential", "private", "nda", "internal"}:
+        return True
+
+    meta_blob = " ".join(
+        str(proj.get(k) or "") for k in ("name", "category", "status", "stack", "client", "client_name")
+    )
+    if _CONFIDENTIAL_MARKER_RE.search(meta_blob):
+        return True
+    bullets = proj.get("bullets") or proj.get("description") or []
+    if isinstance(bullets, str):
+        bullets = [bullets]
+    bullets_blob = " ".join(str(b or "") for b in bullets)
+    if _CONFIDENTIAL_MARKER_RE.search(bullets_blob):
+        return True
+
+    if confidential_terms:
+        full_blob = f"{meta_blob} {bullets_blob}".lower()
+        for term in confidential_terms:
+            t_low = str(term or "").strip().lower()
+            if len(t_low) >= 3 and re.search(rf"(?<!\w){re.escape(t_low)}(?!\w)", full_blob):
+                return True
+    return False
+
+
+def filter_non_confidential_projects(
+    projects: Optional[List[Dict[str, Any]]],
+    profile: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Filter out any confidential client projects using both entry flags and profile rules."""
+    terms = extract_confidential_terms(profile) if profile else set()
+    return [
+        copy.deepcopy(pr)
+        for pr in (projects or [])
+        if isinstance(pr, dict) and not is_confidential_project(pr, confidential_terms=terms)
+    ]
+
+
+def redact_confidential_resume_text(resume_text: str, profile: Optional[Dict[str, Any]] = None) -> str:
+    """Strip confidentiality/agent-rule sections and lines naming confidential client projects."""
+    if not resume_text:
+        return ""
+    terms = extract_confidential_terms(profile) if profile else set()
+    lines = str(resume_text).replace("\r\n", "\n").splitlines()
+    out: List[str] = []
+    skip_sec = False
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if _CONFIDENTIAL_SEC_HDR_RE.match(ln):
+            skip_sec = True
+            continue
+        if skip_sec:
+            if _OTHER_MAJOR_SEC_HDR_RE.match(ln) or re.match(r"^(?:online\s+profiles|candidate\s+summary)\b", ln, re.I):
+                skip_sec = False
+            else:
+                continue
+        if _CONFIDENTIAL_MARKER_RE.search(ln):
+            continue
+        if terms and any(re.search(rf"(?<!\w){re.escape(t)}(?!\w)", ln, re.I) for t in terms):
+            continue
+        out.append(raw_ln)
+    return "\n".join(out)
+
+
+def check_confidential_mentions(text_blob: str, profile: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Return any declared confidential client/project terms or explicit confidential phrasing in text_blob."""
+    if not text_blob:
+        return []
+    hits: List[str] = []
+    seen: Set[str] = set()
+    for term in sorted(extract_confidential_terms(profile)):
+        m = re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text_blob, re.I)
+        if m and m.group(0).lower() not in seen:
+            seen.add(m.group(0).lower())
+            hits.append(m.group(0))
+    for m in _CONFIDENTIAL_MARKER_RE.finditer(text_blob):
+        tok = m.group(0).strip()
+        if tok.lower() not in seen:
+            seen.add(tok.lower())
+            hits.append(tok)
+    return hits
+
+
 def normalize_project_entry(proj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Normalize a single project into the canonical inventory schema without fabricating facts."""
-    if not isinstance(proj, dict):
+    if not isinstance(proj, dict) or is_confidential_project(proj):
         return None
     name = str(proj.get("name") or "").strip()
     if not name:
@@ -928,22 +1164,54 @@ def score_project_relevance(
     return score_project_relevance_detailed(project, jd_analysis, weights=weights)["score"]
 
 
+def is_php_focused_jd(
+    jd_analysis: Optional[Dict[str, Any]],
+    job: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when the target JD primarily targets PHP/CodeIgniter/Laravel backend or full-stack work."""
+    jd = jd_analysis if isinstance(jd_analysis, dict) else {}
+    j = job if isinstance(job, dict) else {}
+    skills_low = {
+        str(s).strip().lower()
+        for k in ("mandatory_skills", "preferred_skills", "all_skills")
+        for s in (jd.get(k) or [])
+        if str(s or "").strip()
+    }
+    if skills_low & {"php", "codeigniter", "laravel", "symfony", "cakephp"}:
+        return True
+    blob = " ".join(
+        str(x or "")
+        for x in (j.get("title"), j.get("description"), jd.get("title"), jd.get("raw_text"))
+        if x
+    ).lower()
+    return bool(re.search(r"\b(?:php|codeigniter|laravel|symfony|cakephp)\b", blob, re.I))
+
+
 def evaluate_and_select_projects(
     projects: List[Dict[str, Any]],
     jd_analysis: Dict[str, Any],
     profile_skills: Optional[List[str]] = None,
     max_projects: int = 4,
     weights: Optional[Dict[str, float]] = None,
+    profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Evaluate all inventory projects, select a diverse JD-fit subset, and record selection/exclusion reasons."""
-    clean_projects = deduplicate_projects(projects)
+    """Evaluate all non-confidential inventory projects, select a diverse JD-fit subset, and record reasons."""
+    safe_projects = filter_non_confidential_projects(projects, profile=profile)
+    clean_projects = deduplicate_projects(safe_projects)
     if not clean_projects:
         return {"considered": [], "selected": [], "selected_report": [], "excluded": [], "inventory": []}
 
+    php_jd = is_php_focused_jd(jd_analysis)
     evaluated: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
     for p in clean_projects:
         detail = score_project_relevance_detailed(p, jd_analysis, weights=weights)
-        evaluated.append((detail["score"], p, detail))
+        adj_score = detail["score"]
+        p_skills_low = {s.lower() for s in (detail.get("project_skills") or [])}
+        # On PHP/CodeIgniter JDs, ensure verified PHP+MySQL practical projects lead over Python/MERN projects
+        if php_jd and ("php" in p_skills_low) and not detail.get("is_academic_stub"):
+            adj_score = round(adj_score + (18.0 if "mysql" in p_skills_low else 12.0), 2)
+            detail = {**detail, "score": adj_score}
+        evaluated.append((adj_score, p, detail))
 
     evaluated.sort(key=lambda x: x[0], reverse=True)
     considered_report = [
@@ -1188,18 +1456,27 @@ def _synthesize_jd_project_bullets(
     norm_p: Dict[str, Any],
     jd_analysis: Dict[str, Any],
     max_bullets: int,
+    *,
+    job: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Synthesize JD-focused implementation bullets strictly from a project's verified evidence."""
+    """Synthesize concise, JD-ordered project bullets strictly from verified facts and template rules."""
     buckets = _extract_verified_project_phrases(norm_p)
     impl = buckets["implementation"]
     sparse_only = buckets["sparse_fallback"]
     jd_caps = _extract_jd_capabilities(jd_analysis)
     jd_skills_low = {s.lower() for s in (jd_analysis.get("all_skills") or [])}
-    role_cat = jd_analysis.get("role_category", "")
+    role_cat = str(jd_analysis.get("role_category") or "")
+    php_focused = is_php_focused_jd(jd_analysis, job=job)
     tech_list = norm_p.get("technologies") or []
-    blob = f"{norm_p.get('stack', '')} {' '.join(norm_p.get('bullets', []))}".lower()
+    blob = f"{norm_p.get('name', '')} {norm_p.get('stack', '')} {' '.join(norm_p.get('bullets', []))}".lower()
+    excluded = set(norm_p.get("excluded_claims") or [])
+    verified_skills = (
+        {s.lower() for s in _extract_project_skills(norm_p)}
+        | {str(t).strip().lower() for t in tech_list if str(t or "").strip()}
+        | {n.lower() for n, rx, _ in (list(COMPILED_EXTRA_JD_SKILLS) + list(_PROJECT_LIB_PATTERNS)) if rx.search(blob)}
+    )
 
-    # Conservative handling for genuinely sparse projects (e.g. 1 generic/academic bullet only)
+    # Conservative handling for genuinely sparse academic/1-bullet projects
     if not impl and sparse_only:
         s0 = sparse_only[0].rstrip(".")
         low0 = s0.lower()
@@ -1211,37 +1488,15 @@ def _synthesize_jd_project_bullets(
             synth = f"{_to_past_action_clause(s0)} using {stack_phrase}."
         else:
             synth = f"{_to_past_action_clause(s0)}."
-        return [re.sub(r"\.\.+", ".", synth)][:max_bullets]
-
-    # When concrete implementation bullets already exist, determine if they are concise/detailed
-    # or short noun fragments needing evidence synthesis for clearer engineering storytelling.
-    avg_len = sum(len(b) for b in impl) / max(1, len(impl))
-    short_fragment_style = (len(impl) >= 3 and avg_len < 78) or bool(sparse_only and len(impl) >= 2)
-
-    if not short_fragment_style and impl:
-        # Score & refine concrete existing bullets toward JD priorities without altering facts
-        scored_bullets: List[Tuple[float, str]] = []
-        jd_kw = set(jd_skills_low) | jd_caps
-        for b in impl:
-            b_clean = _to_past_action_clause(b)
-            if not b_clean:
-                continue
-            if not b_clean.endswith("."):
-                b_clean += "."
-            b_low = b_clean.lower()
-            kw_hits = sum(1 for kw in jd_skills_low if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", b_low))
-            cap_hits = sum(1 for c in jd_caps for cap_name, rx, _ in _PROJ_CAPABILITY_PATTERNS if cap_name == c and rx.search(b_low))
-            act_hits = sum(1 for act in ("crud", "database", "api", "query", "scoring", "aggregat", "auth", "tiptap", "react", "sqlite", "mongodb", "mysql") if act in b_low)
-            score = (kw_hits * 3.5) + (cap_hits * 2.5) + (act_hits * 1.5)
-            scored_bullets.append((score, b_clean))
-        scored_bullets.sort(key=lambda x: x[0], reverse=True)
-        chosen = [b for _, b in scored_bullets[:max_bullets]]
-        if chosen:
-            return chosen
-
-    # Synthesize cohesive Action + Implementation Detail + Tech Context bullets strictly from verified layer clauses
-    synthesized: List[str] = []
-    excluded = set(norm_p.get("excluded_claims") or [])
+        synth_clean = re.sub(r"\.\.+", ".", synth)
+        bl_mod = _bl()
+        linted = bl_mod.lint_and_regenerate_bullets(
+            [synth_clean],
+            allowed_numbers=bl_mod.extract_allowed_profile_numbers(project_entry=norm_p),
+            extra_tech_terms=tech_list,
+            max_retries=0,
+        )["bullets"]
+        return (linted or [synth_clean])[:max_bullets]
 
     def _tech_in_cat(tok: str, cat: str) -> bool:
         tl = tok.lower()
@@ -1254,131 +1509,198 @@ def _synthesize_jd_project_bullets(
     fe_techs = [t for t in tech_list if _tech_in_cat(t, "frontend")]
     db_techs = [t for t in tech_list if _tech_in_cat(t, "database")]
 
-    be_str = " and ".join(be_techs[:2])
-    fe_str = " and ".join(fe_techs[:2])
-    db_str = " and ".join(db_techs[:2])
+    candidates_with_scores: List[Tuple[float, int, str]] = []
+    has_php_mysql = "php" in verified_skills and "mysql" in verified_skills
 
-    candidates_with_scores: List[Tuple[float, str]] = []
-
-    # Clause 1: Backend + Persistence + CRUD/Auth synthesis
-    if buckets["database"] or buckets["backend"] or buckets["auth"] or buckets["apis"]:
-        parts: List[str] = []
-        if buckets["auth"] and "authentication" not in excluded:
-            parts.append("user authentication and session handling")
-        if re.search(r"\bcrud|create,\s*view,\s*edit|income.*expense|categor", blob):
-            if re.search(r"\bincome.*expense|financial\s+management", blob):
-                parts.append("categorized income/expense CRUD workflows")
-            elif re.search(r"\bnotes?\b", blob):
-                parts.append("note CRUD operations")
+    # --- Pattern Group 1: PHP/MySQL Financial / Expense Tracker Layers (strict PHP JD order) ---
+    is_finance_proj = bool(re.search(r"\b(?:income|expense|financial|profit/loss|expense\s+tracker)\b", blob))
+    if is_finance_proj:
+        order_idx = 0
+        # 1a. User registration, login & session handling
+        if "authentication" not in excluded and (
+            buckets["auth"] or re.search(r"\b(?:user\s+registration|login/session|login|session\s+handling|authenticated)\b", blob)
+        ):
+            order_idx += 1
+            has_reg = bool(re.search(r"\bregistration\b", blob))
+            has_login = bool(re.search(r"\blogin\b", blob))
+            has_sess = bool(re.search(r"\bsession\b", blob))
+            if has_php_mysql and has_reg and has_login and has_sess:
+                b_auth = "Built PHP/MySQL user registration, login, and session handling for a personal finance dashboard."
+            elif has_php_mysql:
+                b_auth = "Built authenticated PHP/MySQL dashboard workflows supporting user login and session management."
             else:
-                parts.append("CRUD workflows")
-        if re.search(r"\blocalstorage\b", blob):
-            parts.append("localStorage UI state synced with backend persistence")
-        elif re.search(r"\bembedded\s+job\s+store|deduplication\b", blob):
-            parts.append("embedded job storage and duplicate-listing deduplication")
-        elif db_str and not parts:
-            parts.append("structured database operations")
-        if buckets["apis"] and not parts:
-            parts.append("backend API integrations")
+                b_auth = "Built authenticated dashboard workflows supporting user login and session management."
+            sc_auth = 22.0 if php_focused else (12.0 if ("auth_sessions" in jd_caps or "Backend" in role_cat) else 6.0)
+            candidates_with_scores.append((sc_auth, -order_idx, b_auth))
 
-        ctx_items = list(dict.fromkeys((be_techs[:2] + db_techs[:1]) if be_techs and db_techs else (be_techs[:2] or db_techs[:2])))
-        stack_ctx = _join_readable_list(ctx_items)
-        lead_verb = "Implemented" if ("crud_operations" in jd_caps or "Backend" in role_cat) else "Built"
-        if parts and stack_ctx:
-            b1 = f"{lead_verb} {stack_ctx}-backed {_join_readable_list(parts[:3])}."
-        elif parts:
-            b1 = f"{lead_verb} {_join_readable_list(parts[:3])}."
+        # 1b. Categorized income/expense CRUD
+        if re.search(r"\bcrud\b", blob) and re.search(r"\b(?:income|expense)\b", blob):
+            order_idx += 1
+            tech_phrase = "PHP and MySQL" if has_php_mysql else (_join_readable_list((be_techs + db_techs)[:2]) or "database queries")
+            if re.search(r"\bcategor", blob):
+                b_crud = f"Implemented categorized income and expense CRUD operations backed by {tech_phrase}."
+            else:
+                b_crud = f"Implemented income and expense CRUD operations backed by {tech_phrase}."
+            sc_crud = 20.0 if php_focused else (13.0 if "crud_operations" in jd_caps else 7.0)
+            candidates_with_scores.append((sc_crud, -order_idx, b_crud))
+
+        # 1c. Analytics & visualizations / goals / subscriptions
+        if buckets["analytics"] or re.search(r"\b(?:analytics|visualizations?|profit/loss|financial\s+goals|subscription\s+tracking)\b", blob):
+            order_idx += 1
+            tech_tail = "PHP and MySQL" if has_php_mysql else (_join_readable_list((fe_techs + db_techs)[:2]) or "JavaScript")
+            if re.search(r"\bprofit/loss\b", blob) and re.search(r"\b(?:goals|subscription)\b", blob):
+                b_ana = f"Developed analytics visualizations, profit/loss tracking, and financial goal views using {tech_tail}."
+            elif re.search(r"\bprofit/loss\b", blob):
+                b_ana = f"Developed financial analytics and profit/loss visualizations using {tech_tail}."
+            else:
+                b_ana = f"Built dashboard analytics visualizations for financial performance tracking using {tech_tail}."
+            sc_ana = 18.0 if php_focused else (14.0 if "analytics_scoring" in jd_caps else 6.5)
+            candidates_with_scores.append((sc_ana, -order_idx, b_ana))
+
+        # 1d. Theming & user preference controls
+        if re.search(r"\b(?:light/dark\s+mode|themes?|currency\s+preferences|notification\s+preferences)\b", blob):
+            order_idx += 1
+            ui_toks = [t for t in ("HTML", "CSS", "JavaScript") if t.lower() in verified_skills or t.lower() + "5" in verified_skills or t.lower() + "3" in verified_skills]
+            ui_toks = ui_toks[:3] if len(ui_toks) >= 2 else (fe_techs[:2] or ["CSS", "JavaScript"])
+            if re.search(r"\bcurrency\b", blob) and re.search(r"\bnotification\b", blob):
+                b_thm = f"Built customizable light/dark themes, currency settings, and notification preferences using {_join_readable_list(ui_toks[:2])}."
+            else:
+                b_thm = f"Implemented responsive light/dark theming and preference settings using {_join_readable_list(ui_toks[:3])}."
+            sc_thm = 16.0 if php_focused else (12.5 if ("Frontend" in role_cat or "rich_ui_state" in jd_caps) else 4.0)
+            candidates_with_scores.append((sc_thm, -order_idx, b_thm))
+
+    # --- Pattern Group 2: JobScout-AI / Job Aggregation & ATS Resume Tailoring ---
+    is_jobscout_proj = bool(
+        re.search(r"\b(?:jobscout|job\s+aggregation|job\s+search|ats\s+tailor|resume\s+tailor)\b", blob)
+    )
+    if is_jobscout_proj and not is_finance_proj:
+        has_py = "python" in verified_skills
+        has_st = "streamlit" in verified_skills
+        has_sql = "sqlite" in verified_skills
+        has_gem = "gemini api" in verified_skills or "gemini" in blob
+        if re.search(r"\baggregat", blob) and (has_sql or "deduplication" in blob):
+            if has_py and has_st and has_sql:
+                b_js1 = "Built a Python/Streamlit job-search app that aggregates listings from multiple sources and deduplicates them in SQLite."
+            else:
+                ctx_j = _join_readable_list([t for t in ("Python", "Streamlit", "SQLite") if t.lower() in verified_skills][:3])
+                b_js1 = f"Built a {ctx_j} job-search app that aggregates multi-source listings with embedded deduplication." if ctx_j else "Built a job-search app aggregating multi-source listings with database deduplication."
+            sc_js1 = 18.0 if (has_py or has_st or has_sql) else 8.0
+            candidates_with_scores.append((sc_js1, -1, b_js1))
+
+        if has_gem and re.search(r"\b(?:ats|pdf|tailor)\b", blob):
+            b_js2 = "Generates ATS-friendly resume PDFs tailored to each job description using the Gemini API."
+            sc_js2 = 16.0 if ("gemini api" in jd_skills_low or "automation_workflows" in jd_caps) else 10.0
+            candidates_with_scores.append((sc_js2, -2, b_js2))
+
+        if re.search(r"\b(?:match\s+scoring|heuristic|scikit-learn)\b", blob):
+            ml_toks = [t for t in ("scikit-learn", "pandas") if t.lower() in verified_skills]
+            ml_phrase = f" using {' and '.join(ml_toks[:2])}" if ml_toks else ""
+            b_js3 = f"Implemented deterministic match scoring and skill-gap analysis{ml_phrase}."
+            sc_js3 = 14.0 if any(t.lower() in jd_skills_low for t in ml_toks) or "analytics_scoring" in jd_caps else 6.0
+            candidates_with_scores.append((sc_js3, -3, b_js3))
+
+        if re.search(r"\bemail\s+alerts\b", blob) and re.search(r"\bbackground\b", blob):
+            py_tail = " using Python" if has_py else ""
+            b_js4 = f"Automated background job fetching, application tracking, and HTML email alerts{py_tail}."
+            candidates_with_scores.append((5.5, -4, b_js4))
+
+    # --- Pattern Group 3: NoteStack / Rich-Text MERN Note App ---
+    is_notestack_proj = bool(re.search(r"\bnotestack|note-taking|tiptap\b", blob))
+    if is_notestack_proj and not is_finance_proj and not is_jobscout_proj:
+        if re.search(r"\bnotes?\b", blob) and re.search(r"\b(?:crud|create,\s*view,\s*edit|persistence|backend)\b", blob):
+            mern_be = [t for t in ("Node.js", "Express.js", "MongoDB") if t.lower() in verified_skills][:3]
+            if mern_be:
+                b_ns1 = f"Built note CRUD API workflows persisted through {_join_readable_list(mern_be)}."
+            else:
+                b_ns1 = "Built full-stack CRUD workflows for creating, editing, and managing persisted notes."
+            sc_ns1 = 15.0 if (jd_skills_low & {"node.js", "express.js", "mongodb"} or "crud_operations" in jd_caps) else 8.0
+            candidates_with_scores.append((sc_ns1, -1, b_ns1))
+
+        if re.search(r"\b(?:react|tiptap|rich[- ]text|media|audio|voice)\b", blob):
+            fe_ns = [t for t in ("React", "React Router", "Tiptap") if t.lower() in verified_skills or t.lower() + ".js" in verified_skills][:3]
+            fe_disp = ["React" if t.lower() == "react.js" else t for t in fe_ns]
+            if "Tiptap" in fe_disp and len(fe_disp) >= 2:
+                b_ns2 = f"Developed responsive {fe_disp[0]} and {fe_disp[1]} views with Tiptap rich-text editing and media notes."
+            elif fe_disp:
+                b_ns2 = f"Developed responsive {_join_readable_list(fe_disp[:3])} interfaces for rich-text editing and media notes."
+            else:
+                b_ns2 = "Developed responsive rich-text note interfaces supporting images and voice recordings."
+            sc_ns2 = 16.0 if ("Frontend" in role_cat or jd_skills_low & {"react", "react.js", "javascript"}) else 7.5
+            candidates_with_scores.append((sc_ns2, -2, b_ns2))
+
+        if re.search(r"\blocalstorage\b", blob) and re.search(r"\bmongodb\b", blob) and len(candidates_with_scores) < 2:
+            b_ns3 = "Synced frontend UI flags via localStorage alongside MongoDB backend note persistence."
+            candidates_with_scores.append((6.0, -3, b_ns3))
+
+    # --- Fallback: Generic Project Evidence Synthesis for arbitrary synthetic projects ---
+    if not candidates_with_scores:
+        avg_len = sum(len(b) for b in impl) / max(1, len(impl))
+        short_fragment_style = (len(impl) >= 3 and avg_len < 78) or bool(sparse_only and len(impl) >= 2)
+        if not short_fragment_style and impl:
+            for idx_b, b in enumerate(impl):
+                b_clean = _to_past_action_clause(b)
+                if not b_clean:
+                    continue
+                if not b_clean.endswith("."):
+                    b_clean += "."
+                b_low = b_clean.lower()
+                kw_hits = sum(1 for kw in jd_skills_low if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", b_low))
+                cap_hits = sum(1 for c in jd_caps for cap_name, rx, _ in _PROJ_CAPABILITY_PATTERNS if cap_name == c and rx.search(b_low))
+                act_hits = sum(1 for act in ("crud", "database", "api", "query", "scoring", "aggregat", "auth", "tiptap", "react", "sqlite", "mongodb", "mysql") if act in b_low)
+                score = (kw_hits * 3.5) + (cap_hits * 2.5) + (act_hits * 1.5)
+                candidates_with_scores.append((score, -idx_b, b_clean))
         else:
-            b1 = _to_past_action_clause(impl[0]) + ("." if not impl[0].endswith(".") else "")
-        s1 = (
-            (3.0 if any(t.lower() in jd_skills_low for t in be_techs + db_techs) else 1.0)
-            + (2.5 if jd_caps & {"crud_operations", "database_queries", "api_integration", "auth_sessions"} else 0.5)
-        )
-        candidates_with_scores.append((s1, b1))
-
-    # Clause 2: Frontend / Interactive UI & Rich Features
-    if buckets["frontend"]:
-        fe_parts: List[str] = []
-        if re.search(r"\btiptap\b", blob):
-            fe_parts.append("Tiptap rich-text editing")
-        if re.search(r"\baudio|voice\s+recording|images/media\b", blob):
-            fe_parts.append("media and audio recording")
-        if re.search(r"\bcustomizable.*themes?|light/dark mode|notification preferences|currency preferences\b", blob):
-            fe_parts.append("theme customization and user preference controls" if "preference" in blob else "customizable responsive themes")
-        elif re.search(r"\bresponsive\b", blob):
-            fe_parts.append("responsive layouts")
-        if re.search(r"\bstreamlit\b", blob) and not fe_parts:
-            fe_parts.append("interactive workspace views")
-
-        ui_ctx = fe_str or db_str
-        if fe_parts and ui_ctx:
-            b2 = f"Built {ui_ctx} frontend workflows supporting {_join_readable_list(fe_parts[:3])}."
-        elif buckets["frontend"]:
-            raw_fe = _to_past_action_clause(buckets["frontend"][0])
-            b2 = raw_fe + ("." if not raw_fe.endswith(".") else "")
-        else:
-            b2 = ""
-        if b2:
-            s2 = (
-                (3.5 if any(t.lower() in jd_skills_low for t in fe_techs) else 0.8)
-                + (3.0 if ("Frontend" in role_cat or "rich_ui_state" in jd_caps) else 0.5)
-            )
-            candidates_with_scores.append((s2, b2))
-
-    # Clause 3: Analytics / Scoring / Domain Automation / Pipeline Engine
-    if buckets["analytics"] or buckets["automation"]:
-        pipe_parts: List[str] = []
-        if re.search(r"\bmulti-source.*aggregat|multi-portal.*aggregat\w*", blob):
-            pipe_parts.append("multi-portal job aggregation")
-        if re.search(r"\bmatch\s+scoring|heuristic.*scoring|scikit-learn\b", blob):
-            pipe_parts.append("deterministic match scoring")
-        if re.search(r"\bgemini\b", blob) and re.search(r"\btailor|ats\b", blob):
-            gem_lbl = "Gemini API" if "gemini api" in blob else "Gemini-assisted"
-            pipe_parts.append(f"{gem_lbl} ATS resume tailoring and PDF generation")
-        if re.search(r"\bapplication\s+tracking\b", blob):
-            pipe_parts.append("application status tracking")
-        if re.search(r"\bfinancial\s+analytics|profit/loss\b", blob):
-            pipe_parts.append("financial analytics and profit/loss visualizations")
-        if re.search(r"\bfinancial\s+goals|subscription\s+tracking\b", blob):
-            pipe_parts.append("goal and subscription tracking")
-        if re.search(r"\bemail\s+alerts|background\s+fetching|automated\s+background\b", blob):
-            pipe_parts.append("automated background fetching and email alerts")
-
-        if pipe_parts:
-            joined_pipe = _join_readable_list(pipe_parts[:3])
-            pipe_low = joined_pipe.lower()
-            ctx_tokens = [
-                t for t in tech_list
-                if any(rx.search(t) for rx in (re.compile(r"python|streamlit|gemini|sqlite|scikit|pandas|php|mysql", re.I),))
-                and t.lower() not in pipe_low
-            ]
-            ctx_phrase = f" using {' and '.join(ctx_tokens[:2])}" if ctx_tokens else ""
-            b3 = f"Engineered {joined_pipe}{ctx_phrase}."
-            s3 = (
-                (3.5 if jd_caps & {"analytics_scoring", "automation_workflows"} else 1.2)
-                + (2.5 if any(t.lower() in jd_skills_low for t in ctx_tokens) else 0.5)
-            )
-            candidates_with_scores.append((s3, b3))
+            if buckets["database"] or buckets["backend"] or buckets["auth"] or buckets["apis"]:
+                parts: List[str] = []
+                if buckets["auth"] and "authentication" not in excluded:
+                    parts.append("user authentication and session handling")
+                if re.search(r"\bcrud|create,\s*view,\s*edit", blob):
+                    parts.append("CRUD database workflows")
+                elif buckets["apis"]:
+                    parts.append("API integrations")
+                ctx_items = list(dict.fromkeys((be_techs[:2] + db_techs[:1])[:3] or db_techs[:2]))
+                stack_ctx = _join_readable_list(ctx_items)
+                lead_verb = "Implemented" if ("crud_operations" in jd_caps or "Backend" in role_cat) else "Built"
+                if parts and stack_ctx:
+                    b1 = f"{lead_verb} {stack_ctx}-backed {_join_readable_list(parts[:2])}."
+                else:
+                    b1 = _to_past_action_clause(impl[0]) + ("." if not impl[0].endswith(".") else "")
+                candidates_with_scores.append((10.0, -1, b1))
+            if buckets["frontend"]:
+                raw_fe = _to_past_action_clause(buckets["frontend"][0])
+                b2 = raw_fe + ("." if not raw_fe.endswith(".") else "")
+                candidates_with_scores.append((8.0, -2, b2))
+            if buckets["analytics"] or buckets["automation"]:
+                raw_an = _to_past_action_clause((buckets["analytics"] or buckets["automation"])[0])
+                b3 = raw_an + ("." if not raw_an.endswith(".") else "")
+                candidates_with_scores.append((7.0, -3, b3))
 
     if candidates_with_scores:
-        # Sort by JD relevance; break ties smoothly preserving natural flow
-        candidates_with_scores.sort(key=lambda x: x[0], reverse=True)
+        candidates_with_scores.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        raw_synthesized: List[str] = []
         seen_synth: Set[str] = set()
-        for _, cand_b in candidates_with_scores:
+        for _, _, cand_b in candidates_with_scores:
             norm_b = re.sub(r"[^a-z0-9]", "", cand_b.lower())
             if norm_b and norm_b not in seen_synth:
                 seen_synth.add(norm_b)
-                synthesized.append(cand_b)
-            if len(synthesized) >= max_bullets:
-                break
-
-    if not synthesized and impl:
-        synthesized = [
+                raw_synthesized.append(cand_b)
+    else:
+        raw_synthesized = [
             (_to_past_action_clause(b) + ("." if not b.rstrip().endswith(".") else ""))
             for b in impl[:max_bullets]
         ]
 
-    return synthesized[:max_bullets]
+    # Lint all synthesized bullets deterministically (<=3 techs, strong verb, profile numbers, <=25 words)
+    bl_mod = _bl()
+    proj_nums = bl_mod.extract_allowed_profile_numbers(project_entry=norm_p)
+    linted_out = bl_mod.lint_and_regenerate_bullets(
+        raw_synthesized,
+        allowed_numbers=proj_nums,
+        extra_tech_terms=tech_list,
+        max_retries=0,
+    )["bullets"]
+    final = linted_out or raw_synthesized
+    return final[:max_bullets]
 
 
 def optimize_project_descriptions(
@@ -1386,6 +1708,8 @@ def optimize_project_descriptions(
     jd_analysis: Dict[str, Any],
     is_primary: bool = True,
     max_bullets: int = 3,
+    *,
+    job: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Generate clean, evidence-based, JD-emphasized project descriptions without modifying stack/links."""
     norm_p = normalize_project_entry(project)
@@ -1401,7 +1725,7 @@ def optimize_project_descriptions(
         norm_p["bullets"] = [b[:300] for b in norm_p["bullets"][:limit]]
         return norm_p
 
-    bullets = _synthesize_jd_project_bullets(norm_p, jd_analysis or {}, max_bullets=limit)
+    bullets = _synthesize_jd_project_bullets(norm_p, jd_analysis or {}, max_bullets=limit, job=job)
     if bullets:
         norm_p["bullets"] = bullets
     return norm_p
@@ -1596,14 +1920,36 @@ def normalize_experience_entry(exp: Dict[str, Any], max_bullets: Optional[int] =
             if any(tr_clean.values()):
                 transitions.append(tr_clean)
 
+    raw_resps = exp.get("responsibilities")
+    struct_resps: List[Dict[str, Any]] = []
+    if isinstance(raw_resps, list):
+        for r_idx, r_item in enumerate(raw_resps):
+            if isinstance(r_item, dict) and (r_item.get("text") or r_item.get("bullet")):
+                r_text = re.sub(r"\s+", " ", str(r_item.get("text") or "").strip())
+                r_bullet = re.sub(r"\s+", " ", str(r_item.get("bullet") or "").strip())
+                struct_resps.append(
+                    {
+                        "id": str(r_item.get("id") or f"resp_{r_idx + 1}").strip(),
+                        "text": r_text or r_bullet,
+                        "bullet": r_bullet or r_text,
+                        "tags": [str(t).strip().lower() for t in (r_item.get("tags") or []) if str(t or "").strip()],
+                        "relevance_keywords": [
+                            str(k).strip().lower() for k in (r_item.get("relevance_keywords") or []) if str(k or "").strip()
+                        ],
+                    }
+                )
+
     raw_bullets = exp.get("bullets")
-    if raw_bullets is None:
-        raw_bullets = exp.get("responsibilities")
+    if raw_bullets is None and not struct_resps:
+        raw_bullets = raw_resps
     bullets = [
         str(b).strip("•-*‣▪ ").strip()
         for b in (raw_bullets or [])
         if isinstance(b, str) and str(b).strip("•-*‣▪ ").strip()
     ]
+    if not bullets and struct_resps:
+        eg_mod = _eg()
+        bullets = [b for b in (eg_mod.rewrite_responsibility_to_bullet(r) for r in struct_resps) if b]
     if max_bullets is not None:
         bullets = bullets[:max_bullets]
 
@@ -1633,6 +1979,8 @@ def normalize_experience_entry(exp: Dict[str, Any], max_bullets: Optional[int] =
     }
     if transitions:
         out["transitions"] = transitions
+    if struct_resps:
+        out["responsibilities"] = struct_resps
     return out
 
 
@@ -1667,6 +2015,8 @@ def normalize_experience_entries(
                     target["bullets"].append(b)
             if max_bullets is not None:
                 target["bullets"] = target["bullets"][:max_bullets]
+            if not target.get("responsibilities") and norm.get("responsibilities"):
+                target["responsibilities"] = copy.deepcopy(norm["responsibilities"])
             for opt_k in ("location", "work_mode"):
                 if not target.get(opt_k) and norm.get(opt_k):
                     target[opt_k] = norm[opt_k]
@@ -1681,59 +2031,37 @@ def normalize_experience_entries(
 
 def _format_range_text(start_date: str, end_date: str) -> str:
     if start_date and end_date:
-        return f"{start_date} – {end_date}"
+        return f"{start_date} - {end_date}"
     return start_date or end_date or ""
 
 
-def format_experience_metadata(exp: Dict[str, Any]) -> str:
-    """Format employment type, dates, location, and work mode into a clean ATS metadata line."""
+def format_experience_metadata(exp: Dict[str, Any], *, reference_date: Any = None) -> str:
+    """Format employment dates (with phase breakdown & total duration), location, and work mode cleanly."""
     if not isinstance(exp, dict):
         return ""
 
     employment_type = _clean_field(exp.get("employment_type") or exp.get("type"))
-    start_date = _clean_field(exp.get("start_date"))
-    end_date = _clean_field(exp.get("end_date"))
-    if end_date.lower() == "present":
-        end_date = "Present"
     period = _clean_field(exp.get("period"))
     location = _clean_field(exp.get("location"))
     work_mode = _clean_field(exp.get("work_mode") or exp.get("mode"))
     transitions = exp.get("transitions") or []
 
     parts: List[str] = []
-
-    if isinstance(transitions, list) and transitions:
-        for tr in transitions:
-            if not isinstance(tr, dict):
-                continue
-            tr_label = _clean_field(tr.get("employment_type") or tr.get("type") or tr.get("role"))
-            tr_span = _format_range_text(
-                _clean_field(tr.get("start_date")),
-                "Present" if _clean_field(tr.get("end_date")).lower() == "present" else _clean_field(tr.get("end_date")),
-            )
-            if tr_label and tr_span:
-                parts.append(f"{tr_label}: {tr_span}")
-            elif tr_span or tr_label:
-                parts.append(tr_span or tr_label)
+    date_dur = _eg().format_experience_dates_and_duration(exp, reference_date=reference_date)
+    if date_dur:
+        has_sub_phases = bool(isinstance(transitions, list) and len(transitions) >= 1) or ("(" in date_dur and ")" in date_dur)
+        if employment_type and not has_sub_phases and employment_type.lower() not in date_dur.lower():
+            parts.append(employment_type)
+        parts.append(date_dur)
     elif period:
         segs = [s.strip() for s in re.split(r"\s*[|·]\s*", period) if s.strip()]
-        # Detect leading overall date-range prefix followed by 2+ labelled phase ranges
-        # (e.g. "November 2025 - Present | Internship: Nov 2025-Jan 2026 | Full-Time: Feb 2026-Present | Fully Remote")
-        labelled_idxs = [
-            i for i, sg in enumerate(segs)
-            if re.match(r"^[A-Za-z][A-Za-z\s\-/]{1,24}:\s*", sg) and _EXP_DATE_RANGE_RE.search(sg)
-        ]
-        if len(labelled_idxs) >= 2 and labelled_idxs[0] > 0:
-            prefix_segs = segs[:labelled_idxs[0]]
-            if all(is_date_or_status_token(ps, allow_role_words=False) for ps in prefix_segs):
-                segs = segs[labelled_idxs[0]:]
-
         normalized_segs = []
         for sg in segs:
-            # Normalize hyphenated Month Year-Month Year to consistent spacing
-            sg_norm = _EXP_DATE_RANGE_RE.sub(lambda m: f"{m.group(1).strip()} – {'Present' if m.group(2).strip().lower() == 'present' else m.group(2).strip()}", sg)
+            sg_norm = _EXP_DATE_RANGE_RE.sub(
+                lambda m: f"{m.group(1).strip()} - {'Present' if m.group(2).strip().lower() == 'present' else m.group(2).strip()}",
+                sg,
+            )
             normalized_segs.append(sg_norm)
-
         joined_period = " | ".join(normalized_segs)
         emp_tokens = [t.strip().lower() for t in re.split(r"\s*(?:->|→|/|,|\band\b)\s*", employment_type) if t.strip()]
         emp_already_covered = bool(emp_tokens) and all(tok in joined_period.lower() for tok in emp_tokens)
@@ -1741,6 +2069,10 @@ def format_experience_metadata(exp: Dict[str, Any]) -> str:
             parts.append(employment_type)
         parts.extend(normalized_segs)
     else:
+        start_date = _clean_field(exp.get("start_date"))
+        end_date = _clean_field(exp.get("end_date"))
+        if end_date.lower() == "present":
+            end_date = "Present"
         date_str = _format_range_text(start_date, end_date)
         if employment_type:
             parts.append(employment_type)
@@ -2328,7 +2660,6 @@ _PAST_VERB_REWRITES = [
     (re.compile(r"^perform\b", re.I), "Performed"),
     (re.compile(r"^execute\b", re.I), "Executed"),
     (re.compile(r"^create\b", re.I), "Created"),
-    (re.compile(r"^architect\b", re.I), "Architected"),
     (re.compile(r"^engineer\b", re.I), "Engineered"),
     (re.compile(r"^optimize\b", re.I), "Optimized"),
     (re.compile(r"^automate\b", re.I), "Automated"),
@@ -2561,20 +2892,23 @@ def refine_experience_bullet(classified: Dict[str, Any], entry_context: Dict[str
             text = re.sub(r"^work\s+(?:primarily|mainly)\s+with\b", "Built production applications with", text, flags=re.I)
     elif re.match(r"^occasionally\s+handle\s+deployment\b", low):
         if "senior" in low:
-            text = "Supported application deployments alongside senior team CI/CD workflows"
+            text = DEPLOY_WORKFLOW_BULLET
         else:
             text = re.sub(r"^occasionally\s+handle\b", "Supported", text, flags=re.I)
+            text = re.sub(r"\s*ci\s*[/\-]?\s*cd\s*", " ", text, flags=re.I)
+    else_clean_deploy = re.sub(r"\bsenior\s+team\s+ci\s*[/\-]?\s*cd\s+workflows\b", "senior team workflows", text, flags=re.I)
+    if else_clean_deploy != text:
+        text = else_clean_deploy
     elif re.match(r"^work\s+in\s+a\b.*\bteam\b", low):
         m_team = re.search(r"(\d+\s*-\s*\d+|\d+)\s+people", low)
         team_sz = f"{m_team.group(1)}-person " if m_team else ""
         text = f"Collaborated within a {team_sz}remote development team under senior review workflows"
-    elif re.match(r"^use\s+git\s+in\s+the\s+company\s+workflow\b", low):
-        if "senior review" in low:
-            text = "Managed Git repository commits and branch workflows aligned with senior code review processes"
-        else:
-            text = "Managed version control using Git branch and commit workflows"
+    elif re.match(r"^use\s+git\s+in\s+the\s+company\s+workflow\b", low) or (
+        re.search(r"\bgit\b", low) and re.search(r"\bsenior\s+(?:code[- ]?)?review\b", low)
+    ):
+        text = _eg().GIT_SENIOR_REVIEW_BULLET
     elif re.match(r"^use\s+git(?:/github)?\s+for\s+version\s+control\b", low):
-        text = "Managed version control with Git and GitHub to support structured, maintainable codebases"
+        text = "Used Git and GitHub for version control to support structured, maintainable codebases"
     else:
         text = re.sub(r"^(?:regularly|responsible\s+for)\s+", "", text, flags=re.I).strip()
         for pat, repl in _PAST_VERB_REWRITES:
@@ -2772,13 +3106,61 @@ def consolidate_experience_bullets(
     return deduped
 
 
+def is_jd_deployment_relevant(
+    jd_analysis: Optional[Dict[str, Any]],
+    job: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True when the target JD places meaningful relevance on CI/CD or application deployments."""
+    jd = jd_analysis if isinstance(jd_analysis, dict) else {}
+    j = job if isinstance(job, dict) else {}
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            j.get("title"),
+            j.get("description"),
+            jd.get("title"),
+            jd.get("raw_text"),
+            " ".join(str(s) for s in (jd.get("all_skills") or [])),
+        )
+        if x
+    )
+    return bool(
+        re.search(
+            r"(?<!\w)(?:ci\s*[/\-]?\s*cd|cicd|continuous\s+(?:integration|deployment|delivery)|"
+            r"deploy(?:ment|ments|ing)?|devops|release\s+pipeline|build\s+pipeline)(?!\w)",
+            blob,
+            re.I,
+        )
+    )
+
+
 def optimize_experience_bullets(
     exp: Dict[str, Any],
     jd_analysis: Optional[Dict[str, Any]] = None,
     *,
-    max_bullets: int = 5,
+    max_bullets: Optional[int] = None,
+    min_bullets: int = 5,
+    allow_deployment_bullet: bool = False,
+    profile: Optional[Dict[str, Any]] = None,
+    job: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Transform, consolidate, and JD-prioritize verified bullets for one employment entry."""
+    eg = _eg()
+    struct_resps = eg.get_structured_responsibilities(exp, profile)
+    if struct_resps:
+        eff_max = max(min_bullets, min(7, int(max_bullets))) if max_bullets is not None else 7
+        gen = eg.generate_experience_section(
+            exp,
+            jd_analysis=jd_analysis,
+            profile=profile,
+            job=job,
+            min_bullets=min_bullets,
+            max_bullets=eff_max,
+        )
+        if gen.get("bullets"):
+            return list(gen["bullets"])
+
+    cap_bullets = 5 if max_bullets is None else int(max_bullets)
     raw_bullets = [
         str(b).strip("•-*‣▪ ").strip()
         for b in (exp.get("bullets") or [])
@@ -2791,10 +3173,26 @@ def optimize_experience_bullets(
     classified = [classify_experience_evidence(b, entry_ctx) for b in raw_bullets]
     consolidated = consolidate_experience_bullets(classified, entry_ctx)
     if not consolidated:
-        return raw_bullets[:max_bullets]
+        return raw_bullets[:cap_bullets]
+
+    high_deploy_jd = is_jd_deployment_relevant(jd_analysis)
+    if high_deploy_jd and allow_deployment_bullet:
+        if not any(DEPLOY_WORKFLOW_BULLET.lower() == str(it.get("refined") or "").lower() for it in consolidated):
+            consolidated.append(
+                {
+                    "raw": DEPLOY_WORKFLOW_BULLET,
+                    "category": "responsibility",
+                    "themes": {"workflow_git_deploy"},
+                    "techs": [],
+                    "has_outcome": False,
+                    "is_generic_umbrella": False,
+                    "evidence_score": 3.5,
+                    "refined": DEPLOY_WORKFLOW_BULLET,
+                }
+            )
 
     # Quantity control: sparse profiles produce fewer accurate bullets (never pad)
-    if len(raw_bullets) <= 2:
+    if len(raw_bullets) <= 2 and not (high_deploy_jd and allow_deployment_bullet):
         return [it["refined"] for it in consolidated[:len(raw_bullets)]]
 
     jd = jd_analysis or {}
@@ -2808,6 +3206,7 @@ def optimize_experience_bullets(
     scored: List[Tuple[float, int, Dict[str, Any]]] = []
     for idx, item in enumerate(consolidated):
         b_low = item["refined"].lower()
+        is_deploy_workflow = b_low.rstrip(".") == DEPLOY_WORKFLOW_BULLET.lower()
         b_techs_low = {t.lower() for t in item["techs"]}
         # Normalize React vs React.js, HTML vs HTML5, CSS vs CSS3 for skill matching
         expanded_techs = set(b_techs_low)
@@ -2847,7 +3246,12 @@ def optimize_experience_bullets(
             + theme_bonus
             + (domain_hits * 1.1)
         )
-        if "team_env" in themes:
+        if is_deploy_workflow:
+            if high_deploy_jd:
+                total_score += 18.0
+            else:
+                total_score -= 1.0
+        elif "team_env" in themes:
             total_score -= 1.5
 
         scored.append((total_score, -idx, item))
@@ -2857,7 +3261,7 @@ def optimize_experience_bullets(
     selected: List[Dict[str, Any]] = []
     covered_themes: Set[str] = set()
     used_tech_sigs: Set[Tuple[str, ...]] = set()
-    target_cap = min(max_bullets, len(remaining))
+    target_cap = min(cap_bullets, len(remaining))
 
     while remaining and len(selected) < target_cap:
         best_idx = 0
@@ -2873,7 +3277,11 @@ def optimize_experience_bullets(
                 best_idx = i
         _, _, chosen = remaining.pop(best_idx)
         # Drop weak team-environment notes once we already have 3+ solid engineering bullets
-        if "team_env" in chosen["themes"] and len(selected) >= 3:
+        if (
+            "team_env" in chosen["themes"]
+            and len(selected) >= 3
+            and not (high_deploy_jd and chosen["refined"].lower().rstrip(".") == DEPLOY_WORKFLOW_BULLET.lower())
+        ):
             continue
         selected.append(chosen)
         covered_themes.update(chosen["themes"] - {"generic_tech_list", "team_env"})
@@ -2968,7 +3376,10 @@ def check_experience_bullet_boundaries(
 
     p = profile or {}
     exp = exp_entry or {}
-    exp_bullets_blob = " ".join(str(b) for b in (exp.get("bullets") or []))
+    eg = _eg()
+    struct_resps = eg.get_structured_responsibilities(exp, p)
+    resp_blob = " ".join(f"{r.get('text', '')} {r.get('bullet', '')}" for r in struct_resps)
+    exp_bullets_blob = " ".join([*(str(b) for b in (exp.get("bullets") or [])), resp_blob]).strip()
     exp_header_blob = f"{exp.get('company', '')} {exp.get('role', '')} {exp.get('period', '')}"
     exp_source_blob = f"{exp_header_blob} {exp_bullets_blob}".strip()
 
@@ -3014,17 +3425,21 @@ def check_experience_bullet_boundaries(
             if len(cand_name) >= 4 and cand_name.lower() not in exp_low:
                 forbidden_projects.append(cand_name)
 
-    allowed_nums = _extract_source_numbers(exp_source_blob)
-    if not exp_source_blob and resume_text:
-        allowed_nums.update(_extract_source_numbers(resume_text))
-    allowed_nums.update({"5", "3"})
+    allowed_nums = eg.extract_experience_allowed_numbers(exp, p, resume_text=resume_text)
 
     valid_bullets: List[str] = []
     violations: List[Dict[str, str]] = []
 
+    conf_terms = extract_confidential_terms(p)
+    skill_inv_for_b = build_skill_evidence_inventory(p) if p else {}
+
     for raw_b in bullets:
         b = re.sub(r"\s+", " ", str(raw_b or "").strip("•-*‣▪ \t")).strip()
         if not b or len(b) < 12:
+            continue
+
+        if conf_terms and check_confidential_mentions(b, p):
+            violations.append({"bullet": b, "reason": "confidential client/project reference"})
             continue
 
         proj_hit = next(
@@ -3035,9 +3450,34 @@ def check_experience_bullet_boundaries(
             violations.append({"bullet": b, "reason": f"personal/academic project crossover ({proj_hit})"})
             continue
 
+        if skill_inv_for_b:
+            lvl_infl = check_skill_level_inflation(b, skill_inv_for_b)
+            if lvl_infl:
+                violations.append({"bullet": b, "reason": lvl_infl[0]["reason"]})
+                continue
+
+        if p:
+            ungrounded_certs = check_certifications_grounded(b, p)
+            if ungrounded_certs:
+                violations.append({"bullet": b, "reason": f"unverified certification claim ({ungrounded_certs[0]})"})
+                continue
+
+        bad_phrase = eg._find_forbidden_experience_phrase(b, source_blob=exp_source_blob)
+        if bad_phrase:
+            violations.append({"bullet": b, "reason": f"disallowed ungrounded phrasing ({bad_phrase})"})
+            continue
+
         err = _validate_bullet_tech_and_metrics(b, allowed_techs_low, allowed_nums, scope_label="employment")
         if err:
             violations.append({"bullet": b, "reason": err})
+            continue
+
+        from core.claims_validator import build_skill_allowlist as _cv_allow
+        al_map = _cv_allow(p) if p else None
+        masked_b = eg._strip_allowed_tech_spans(b, al_map) if al_map else re.sub(r"\b(?:html5|css3|php\s*[578]|es6)\b", " ", b, flags=re.I)
+        bad_num = next((m.group(0) for m in re.finditer(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b", masked_b) if m.group(0).replace(",", "") not in allowed_nums), None)
+        if bad_num:
+            violations.append({"bullet": b, "reason": f"number not present in profile ({bad_num})"})
             continue
 
         valid_bullets.append(b)
@@ -3050,10 +3490,13 @@ def check_project_description_boundaries(
     project_entry: Dict[str, Any],
     *,
     all_projects: Optional[List[Dict[str, Any]]] = None,
+    profile: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], List[Dict[str, str]]]:
     """Validate project bullets strictly against that single project's verified evidence & constraints."""
     if not bullets:
         return [], []
+    if is_confidential_project(project_entry, extract_confidential_terms(profile) if profile else None):
+        return [], [{"bullet": str(b), "reason": "confidential client project"} for b in bullets if str(b).strip()]
 
     norm_p = normalize_project_entry(project_entry) or copy.deepcopy(project_entry)
     proj_source = f"{norm_p.get('name', '')} {norm_p.get('stack', '')} {' '.join(norm_p.get('bullets') or [])}".strip()
@@ -3064,6 +3507,7 @@ def check_project_description_boundaries(
     allowed_nums = _extract_source_numbers(proj_source) | {"5", "3"}
     excluded = set(norm_p.get("excluded_claims") or [])
     p_name_low = str(norm_p.get("name") or "").lower()
+    skill_inv_p = build_skill_evidence_inventory(profile) if profile else {}
 
     other_proj_names: List[str] = []
     for op in (all_projects or []):
@@ -3086,6 +3530,19 @@ def check_project_description_boundaries(
         if _PROJ_GUARDRAIL_RE.search(b):
             violations.append({"bullet": b, "reason": "meta guardrail instruction"})
             continue
+        if _CONFIDENTIAL_MARKER_RE.search(b) or (profile and check_confidential_mentions(b, profile)):
+            violations.append({"bullet": b, "reason": "confidential client/project reference"})
+            continue
+        if skill_inv_p:
+            lvl_infl = check_skill_level_inflation(b, skill_inv_p)
+            if lvl_infl:
+                violations.append({"bullet": b, "reason": lvl_infl[0]["reason"]})
+                continue
+        if profile:
+            ungrounded_certs = check_certifications_grounded(b, profile)
+            if ungrounded_certs:
+                violations.append({"bullet": b, "reason": f"unverified certification claim ({ungrounded_certs[0]})"})
+                continue
 
         # Enforce repository negative constraints (e.g. 'authentication' disallowed on NoteStack)
         violated_claim = next(
@@ -3122,9 +3579,10 @@ def sanitize_tailored_projects(
     *,
     full_inventory: Optional[List[Dict[str, Any]]] = None,
     jd_analysis: Optional[Dict[str, Any]] = None,
+    profile: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, str]]]:
     """Safely apply AI-tailored descriptions onto canonical projects without altering stack, names, or URLs."""
-    inv = full_inventory or canonical_projects or []
+    inv = filter_non_confidential_projects(full_inventory or canonical_projects or [], profile=profile)
     inv_by_norm: Dict[str, Dict[str, Any]] = {}
     for p in inv:
         np = normalize_project_entry(p)
@@ -3134,6 +3592,8 @@ def sanitize_tailored_projects(
     ai_by_norm: Dict[str, List[str]] = {}
     for item in (ai_projects or []):
         if not isinstance(item, dict) or not item.get("name"):
+            continue
+        if is_confidential_project(item, extract_confidential_terms(profile) if profile else None):
             continue
         n_key = _normalize_name(item["name"])
         raw_b = item.get("bullets") or item.get("description") or []
@@ -3145,18 +3605,28 @@ def sanitize_tailored_projects(
     updated: List[Dict[str, Any]] = []
     all_violations: List[Dict[str, str]] = []
 
-    for cp in (canonical_projects or []):
+    for cp in filter_non_confidential_projects(canonical_projects or [], profile=profile):
         cp_copy = copy.deepcopy(cp)
         n_key = _normalize_name(cp_copy.get("name", ""))
         src_proj = inv_by_norm.get(n_key, cp_copy)
         cand_ai = ai_by_norm.get(n_key)
         if cand_ai:
             valid, viol = check_project_description_boundaries(
-                cand_ai, src_proj, all_projects=inv
+                cand_ai, src_proj, all_projects=inv, profile=profile
             )
             all_violations.extend(viol)
             if valid:
-                cp_copy["bullets"] = valid[:len(cp_copy.get("bullets") or []) or 2]
+                bl_mod = _bl()
+                p_cap = len(cp_copy.get("bullets") or []) or 2
+                p_nums = bl_mod.extract_allowed_profile_numbers(profile, project_entry=src_proj)
+                linted = bl_mod.lint_and_regenerate_bullets(
+                    valid,
+                    profile=profile,
+                    allowed_numbers=p_nums,
+                    max_retries=0,
+                    fallback_bullets=cp_copy.get("bullets") or [],
+                )
+                cp_copy["bullets"] = (linted["bullets"] or cp_copy.get("bullets") or [])[:p_cap]
         updated.append(cp_copy)
 
     return updated, all_violations
@@ -3180,15 +3650,39 @@ def sanitize_tailored_experience_bullets(
         profile=profile,
         resume_text=resume_text,
     )
-    if valid:
+    eg = _eg()
+    struct_resps = eg.get_structured_responsibilities(exp_entry, profile)
+    need_struct_fallback = bool(struct_resps) and (bool(violations) or len(valid) < min(5, len(struct_resps)))
+    if valid and not need_struct_fallback:
         entry_ctx = extract_entry_tech_context(exp_entry)
         classified = [classify_experience_evidence(b, entry_ctx) for b in valid]
         consolidated = consolidate_experience_bullets(classified, entry_ctx)
         deduped_texts = [it["refined"] for it in consolidated][:max_bullets]
-        if deduped_texts:
-            return deduped_texts, violations
+        bl_mod = _bl()
+        exp_nums = eg.extract_experience_allowed_numbers(exp_entry, profile, resume_text=resume_text)
+        linted_exp = bl_mod.lint_and_regenerate_bullets(
+            deduped_texts,
+            profile=profile,
+            allowed_numbers=exp_nums,
+            max_retries=0,
+        )["bullets"]
+        if linted_exp and (not struct_resps or len(linted_exp) >= min(5, len(struct_resps))):
+            return linted_exp, violations
 
-    fallback = optimize_experience_bullets(exp_entry, jd_analysis, max_bullets=max_bullets)
+    p_exp = profile.get("experience") if isinstance(profile, dict) else []
+    has_deploy = any(
+        "deploy" in str(b).lower() or "ci/cd" in str(b).lower()
+        for ex in ([exp_entry] + (p_exp if isinstance(p_exp, list) else []))
+        if isinstance(ex, dict)
+        for b in (ex.get("bullets") or [])
+    )
+    fallback = optimize_experience_bullets(
+        exp_entry,
+        jd_analysis,
+        max_bullets=7 if struct_resps else max_bullets,
+        allow_deployment_bullet=has_deploy,
+        profile=profile,
+    )
     return fallback, violations
 
 
@@ -3355,6 +3849,217 @@ _EVIDENCE_TIER_ORDER: Dict[str, int] = {
     "jd_only": 0,
 }
 
+SKILL_LEVEL_ORDER: Dict[str, int] = {
+    "professional": 4,
+    "advanced": 3,
+    "intermediate": 2,
+    "learning": 1,
+    "unrated": 0,
+}
+
+DEPLOY_WORKFLOW_BULLET = "Supported application deployments alongside senior team workflows"
+
+FIXED_SKILL_TAXONOMY: Tuple[str, ...] = (
+    "Core:",
+    "Frontend & Styling:",
+    "Backend & Databases:",
+    "Tools:",
+    "Currently Learning:",
+)
+
+_SKILLS_SECTION_BANNED_KEYS: FrozenSet[str] = frozenset({
+    "crud",
+    "rest_apis",
+    "ci_cd",
+})
+
+_SKILLS_SECTION_BAN_RE = re.compile(
+    r"^(?:"
+    r"crud(?:\s+(?:operations?|workflows?|apis?))?|"
+    r"rest(?:ful)?(?:[-\s]+api(?:s|[\-\s]*stuff)?|[-\s]+architecture)?|"
+    r"web\s+apis?|apis?|api\s+integrations?|"
+    r"ci\s*[/\-]?\s*cd|cicd|continuous\s+(?:integration|deployment|delivery)(?:\s*/\s*continuous\s+(?:deployment|delivery))?|"
+    r"problem[\s\-]*solving|team[\s\-]*work|team\s+player|collaboration|communication(?:\s+skills)?|"
+    r"time\s+management|critical\s+thinking|adaptability|attention\s+to\s+detail|"
+    r"leadership|self[\-\s]+motivated|quick\s+learner|fast\s+learner|soft\s+skills?"
+    r")$",
+    re.I,
+)
+
+_ABSTRACT_CONCEPT_KEYS: FrozenSet[str] = frozenset({
+    "mvc",
+    "oop",
+    "responsive_design",
+    "accessibility",
+    "seo",
+})
+
+_DATA_AI_TOOL_KEYS: FrozenSet[str] = frozenset({
+    "streamlit",
+    "gemini_api",
+    "openai_api",
+    "scikit_learn",
+    "pandas",
+    "numpy",
+    "matplotlib",
+})
+
+_TAXONOMY_FRONTEND_KEYS: FrozenSet[str] = frozenset({
+    "html",
+    "css",
+    "javascript",
+    "typescript",
+    "tailwind_css",
+    "bootstrap",
+    "react",
+    "react_router",
+    "nextjs",
+    "vuejs",
+    "angular",
+    "redux",
+    "sass___scss",
+    "framer_motion",
+    "tiptap",
+    "localstorage",
+})
+
+_TAXONOMY_BACKEND_DB_KEYS: FrozenSet[str] = frozenset({
+    "php",
+    "mysql",
+    "nodejs",
+    "phpmyadmin",
+    "python",
+    "sql",
+    "sqlite",
+    "postgresql",
+    "ms_sql",
+    "oracle_db",
+    "mongodb",
+    "mongoose",
+    "redis",
+    "laravel",
+    "expressjs",
+    "nestjs",
+    "django",
+    "flask",
+    "fastapi",
+    "java",
+    "spring_boot",
+    "csharp",
+    "dotnet",
+    "aspnet",
+    "go",
+    "rust",
+    "ruby",
+    "ruby_on_rails",
+    "graphql",
+    "codeigniter",
+    "symfony",
+    "json",
+})
+
+
+def is_banned_skills_section_term(term: str) -> bool:
+    """Return True when a term is a banned non-skill (CRUD, REST phrasing, soft skills, CI/CD) in Skills."""
+    clean = re.sub(r"\([^)]*\)", "", str(term or "")).strip(" \t•-*‣▪:,;")
+    if not clean:
+        return True
+    if _SKILLS_SECTION_BAN_RE.match(clean):
+        return True
+    if re.search(r"\b(?:rest[-\s]*api|crud|problem[\s\-]*solving|teamwork|ci\s*[/\-]?\s*cd)\b", clean, re.I):
+        return True
+    ck, _, _ = normalize_skill_token(clean)
+    return ck in _SKILLS_SECTION_BANNED_KEYS
+
+_SKILL_LEVEL_ALIASES: Dict[str, str] = {
+    "professional": "professional",
+    "strong": "professional",
+    "professional / strong": "professional",
+    "professional/strong": "professional",
+    "advanced": "advanced",
+    "intermediate": "intermediate",
+    "learning": "learning",
+    "beginner": "learning",
+    "learning/beginner": "learning",
+    "beginner/learning": "learning",
+    "currently learning": "learning",
+    "unrated": "unrated",
+}
+
+
+def normalize_skill_level_label(raw: Any) -> str:
+    """Normalize a declared skill level string into one of professional|advanced|intermediate|learning|unrated."""
+    s = re.sub(r"\s+", " ", str(raw or "").strip().lower())
+    if not s:
+        return "unrated"
+    if s in _SKILL_LEVEL_ALIASES:
+        return _SKILL_LEVEL_ALIASES[s]
+    if "learning" in s or "beginner" in s:
+        return "learning"
+    if "professional" in s:
+        return "professional"
+    if "advanced" in s:
+        return "advanced"
+    if "intermediate" in s:
+        return "intermediate"
+    return "unrated"
+
+
+def resolve_profile_skill_levels(profile: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, str]]:
+    """Read skill levels strictly from profile['skill_levels']. Never infers from free text or defaults."""
+    p = profile if isinstance(profile, dict) else {}
+    raw_levels = p.get("skill_levels")
+    if not isinstance(raw_levels, dict):
+        return {}
+
+    resolved: Dict[str, Dict[str, str]] = {}
+    for k, v in raw_levels.items():
+        k_str = str(k or "").strip()
+        if not k_str:
+            continue
+        norm_k_as_lvl = normalize_skill_level_label(k_str)
+        # Support grouped shape {"professional": ["PHP", "MySQL"], ...}
+        if isinstance(v, (list, tuple, set)) and norm_k_as_lvl != "unrated":
+            for raw_sk in v:
+                sk_s = str(raw_sk or "").strip()
+                if not sk_s:
+                    continue
+                ck, cdisp, _ = normalize_skill_token(sk_s)
+                if ck:
+                    resolved[ck] = {"level": norm_k_as_lvl, "display_name": cdisp}
+            continue
+        if isinstance(v, str) and norm_k_as_lvl != "unrated" and "," in v:
+            for raw_sk in v.split(","):
+                sk_s = raw_sk.strip()
+                if not sk_s:
+                    continue
+                ck, cdisp, _ = normalize_skill_token(sk_s)
+                if ck:
+                    resolved[ck] = {"level": norm_k_as_lvl, "display_name": cdisp}
+            continue
+
+        # Standard shape {"PHP": "professional", ...}
+        lvl = normalize_skill_level_label(v)
+        if lvl != "unrated":
+            ck, cdisp, _ = normalize_skill_token(k_str)
+            if ck:
+                resolved[ck] = {"level": lvl, "display_name": cdisp}
+    return resolved
+
+
+def get_unrated_profile_skills(
+    profile: Optional[Dict[str, Any]],
+    inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    """Return display names of skills present in the profile that have no declared level in skill_levels."""
+    inv = inventory if inventory is not None else build_skill_evidence_inventory(profile)
+    out = [
+        str(entry.get("display_name") or "").strip()
+        for entry in inv.values()
+        if entry.get("skill_level", "unrated") == "unrated" and str(entry.get("display_name") or "").strip()
+    ]
+    return sorted(out, key=str.lower)
+
 _SKILL_TOKEN_NOISE_RE = re.compile(
     r"^(?:public\s+github|not\s+deployed|previously\s+deployed|categorized.*|"
     r"full[- ]stack\s+web\s+application|web\s+application|financial\s+management.*|"
@@ -3462,20 +4167,20 @@ def _extract_canonical_skills_from_text(
 
 
 def _extract_resume_text_skill_sections(resume_text: str) -> Dict[str, Any]:
-    """Safely parse only Skills / Skill Hierarchy and Education Coursework sections from resume_text.
+    """Safely parse only Skills and Education Coursework sections from resume_text for allowlist membership.
 
+    resume_text is allowlist membership evidence only — NEVER a source of skill levels.
     Never mines strategy rules, agent instructions, confidentiality notes, or negative guardrails.
     """
     out: Dict[str, Any] = {
-        "listed_skills": [],   # List[Tuple[skill_text, proficiency_note]]
+        "listed_skills": [],   # List[Tuple[skill_text, ""]] (never infers levels)
         "edu_skills": [],      # List[str]
     }
     if not resume_text:
         return out
 
-    lines = resume_text.replace("\r\n", "\n").splitlines()
+    lines = redact_confidential_resume_text(resume_text).splitlines()
     mode = ""
-    hierarchy_note = ""
 
     skills_hdr_re = re.compile(
         r"^(?:\d+[\.\)]\s*)?(?:technical\s+skills|verified\s+skill\s+hierarchy|skills\s*(?:&|and)\s*competencies|core\s+skills|skills)\s*[:\-–—]?$",
@@ -3490,6 +4195,18 @@ def _extract_resume_text_skill_sections(resume_text: str) -> Dict[str, Any]:
         r"ai\s+job-agent\s+rules|candidate\s+summary|online\s+profiles)\b",
         re.I,
     )
+    level_label_only_re = re.compile(
+        r"^(?:professional(?:\s*/\s*strong(?:\s+working\s+knowledge)?)?|advanced|intermediate|"
+        r"beginner(?:\s*/\s*currently\s+learning)?|currently\s+learning|learning(?:\s+stack)?|"
+        r"learning\s*/\s*beginner)\s*[:=\-–—]?$",
+        re.I,
+    )
+    level_prefix_re = re.compile(
+        r"^(?:professional(?:\s*/\s*strong(?:\s+working\s+knowledge)?)?|advanced|intermediate|"
+        r"beginner(?:\s*/\s*currently\s+learning)?|currently\s+learning|learning(?:\s+stack)?|"
+        r"learning\s*/\s*beginner)\s*[:=\-–—]\s*(.+)$",
+        re.I,
+    )
 
     for raw_ln in lines:
         ln = raw_ln.strip()
@@ -3499,48 +4216,32 @@ def _extract_resume_text_skill_sections(resume_text: str) -> Dict[str, Any]:
             continue
         if skills_hdr_re.match(ln):
             mode = "skills"
-            hierarchy_note = ""
             continue
         if edu_hdr_re.match(ln):
             mode = "education"
-            hierarchy_note = ""
             continue
         if other_hdr_re.match(ln):
             mode = ""
-            hierarchy_note = ""
             continue
 
         if mode == "skills":
             low = ln.lower()
             if "master career profile" in low:
                 mode = ""
-                hierarchy_note = ""
                 continue
-            if re.match(r"^(?:beginner|currently\s+learning|learning\s+stack)\b", low):
-                hierarchy_note = "learning"
-                if ":" in ln:
-                    ln = ln.split(":", 1)[1].strip()
-                else:
-                    continue
+            if level_label_only_re.match(ln):
+                continue
+            m_lvl = level_prefix_re.match(ln)
+            if m_lvl:
+                ln = m_lvl.group(1).strip()
+                low = ln.lower()
             elif re.match(r"^conditional\s+tools?\b", low):
-                hierarchy_note = "conditional"
-                # Parse only the tool names before "should be surfaced"
                 ln_tools = re.split(r"\bshould\s+be\s+surfaced\b", ln.split(":", 1)[-1], maxsplit=1, flags=re.I)[0]
                 for tok in re.split(r"[,|/•]|\band\b", ln_tools, flags=re.I):
                     tc = tok.strip()
                     if tc:
-                        out["listed_skills"].append((tc, "conditional"))
+                        out["listed_skills"].append((tc, ""))
                 mode = ""
-                hierarchy_note = ""
-                continue
-            elif re.match(r"^professional\s*/\s*strong\b", low):
-                hierarchy_note = "strong"
-                continue
-            elif re.match(r"^advanced\b", low):
-                hierarchy_note = "advanced"
-                continue
-            elif re.match(r"^intermediate\b", low):
-                hierarchy_note = "intermediate"
                 continue
 
             if _SKILL_GUARDRAIL_LINE_RE.search(ln) or re.search(r"\b(?:not\s+claim|never\s+claim|should\s+be\s+surfaced|advanced/professional\s+expertise)\b", low):
@@ -3548,7 +4249,6 @@ def _extract_resume_text_skill_sections(resume_text: str) -> Dict[str, Any]:
             if ln.endswith(".") and len(ln.split()) >= 5:
                 continue
 
-            # Split pipe / comma separated skills on skill-section lines
             clean_ln = re.sub(r"^(?:skills?|technologies|tools|frameworks|languages|databases)\s*:\s*", "", ln, flags=re.I)
             for tok in re.split(r"\s*\|\s*|,\s*", clean_ln):
                 t_clean = tok.strip(" •-*‣▪\t")
@@ -3556,12 +4256,7 @@ def _extract_resume_text_skill_sections(resume_text: str) -> Dict[str, Any]:
                     continue
                 if re.search(r"\b(?:not\s+claim|never\s+claim|expertise|master\s+career\s+profile)\b", t_clean, re.I):
                     continue
-                note = hierarchy_note
-                if re.search(r"\b(?:learning|beginner)\b", t_clean, re.I):
-                    note = "learning"
-                elif re.search(r"\bsecondary\b", t_clean, re.I) and not note:
-                    note = "secondary"
-                out["listed_skills"].append((t_clean, note))
+                out["listed_skills"].append((t_clean, ""))
 
         elif mode == "education":
             if _SKILL_GUARDRAIL_LINE_RE.search(ln):
@@ -3602,6 +4297,21 @@ def build_skill_evidence_inventory(profile: Optional[Dict[str, Any]]) -> Dict[st
         ck, cdisp, cfac = normalize_skill_token(raw_tok)
         if ck and ck not in _SKILL_SPEC_BY_KEY and not _SKILL_TOKEN_NOISE_RE.match(cdisp):
             custom_lookup[ck] = (cdisp, cfac)
+
+    structured_levels: Dict[str, str] = {}
+    structured_entries = p.get("structured_skills") if isinstance(p.get("structured_skills"), list) else []
+    for se in structured_entries:
+        if not isinstance(se, dict):
+            continue
+        se_name = str(se.get("skill") or "").strip()
+        if not se_name:
+            continue
+        ck, cdisp, cfac = normalize_skill_token(se_name)
+        if ck and ck not in _SKILL_SPEC_BY_KEY and not _SKILL_TOKEN_NOISE_RE.match(cdisp):
+            custom_lookup[ck] = (se_name, cfac)
+        se_lvl = normalize_skill_level_label(se.get("level"))
+        if ck and se_lvl != "unrated":
+            structured_levels[ck] = se_lvl
 
     def _register(
         canon_key: str,
@@ -3676,8 +4386,9 @@ def build_skill_evidence_inventory(profile: Optional[Dict[str, Any]]) -> Dict[st
                 ck, cdisp, cfac = normalize_skill_token(t_raw)
                 _register(ck, cdisp, cfac, "professional", src_label, detail="Listed in experience technologies")
 
-    # 2. Project evidence (deduplicated, normalized project inventory)
-    norm_projs = normalize_project_inventory(p.get("projects") or [])
+    # 2. Project evidence (non-confidential, deduplicated, normalized project inventory)
+    safe_projs = filter_non_confidential_projects(p.get("projects") or [], p)
+    norm_projs = normalize_project_inventory(safe_projs)
     for prj in norm_projs:
         p_name = prj.get("name") or "Project"
         # Scan stack and technologies first (extracting canonical skills cleanly, never polluted phrases)
@@ -3708,7 +4419,7 @@ def build_skill_evidence_inventory(profile: Optional[Dict[str, Any]]) -> Dict[st
                 )
 
     # 3. Education & coursework evidence
-    parsed_rt = _extract_resume_text_skill_sections(str(p.get("resume_text") or ""))
+    parsed_rt = _extract_resume_text_skill_sections(redact_confidential_resume_text(str(p.get("resume_text") or ""), p))
     for edu in (p.get("education") or []):
         if not isinstance(edu, dict):
             continue
@@ -3764,17 +4475,50 @@ def build_skill_evidence_inventory(profile: Optional[Dict[str, Any]]) -> Dict[st
                     detail="Explicitly listed in master skill categories",
                 )
 
-    for raw_tok, note in parsed_rt["listed_skills"]:
+    for raw_tok, _ in parsed_rt["listed_skills"]:
         ck, cdisp, cfac = normalize_skill_token(raw_tok)
         _register(
-            ck, cdisp, cfac, "profile_listed", "Master Profile Skill Hierarchy",
+            ck, cdisp, cfac, "profile_listed", "Master Profile Skills Section",
             detail="Explicitly listed in resume skills section",
-            proficiency_note=note,
         )
 
-    # Sort evidence_types descending by tier strength for clean reporting
-    for item in inventory.values():
+    # 5. Structured skills & declared skill_levels (data/master_profile.json or profile['skill_levels'])
+    skill_levels_map = resolve_profile_skill_levels(p)
+    for se in structured_entries:
+        if not isinstance(se, dict):
+            continue
+        se_name = str(se.get("skill") or "").strip()
+        if not se_name:
+            continue
+        ck, cdisp, cfac = normalize_skill_token(se_name)
+        if not ck:
+            continue
+        _register(
+            ck,
+            se_name,
+            _SKILL_SPEC_BY_KEY[ck][1] if ck in _SKILL_SPEC_BY_KEY else cfac,
+            "profile_listed",
+            "Master Career Profile Structured Skills",
+            detail=f"Structured master skill ({se.get('category') or 'General'})",
+        )
+
+    for ck, lvl_info in skill_levels_map.items():
+        if ck not in inventory:
+            _register(
+                ck,
+                lvl_info["display_name"],
+                _SKILL_SPEC_BY_KEY[ck][1] if ck in _SKILL_SPEC_BY_KEY else "tools",
+                "profile_listed",
+                "Master Profile Skill Levels",
+                detail="Explicitly rated in profile skill_levels",
+            )
+
+    # Assign strict skill_level from profile['skill_levels'] first, then structured_skills data; unrated stays "unrated"
+    for ck, item in inventory.items():
         item["evidence_types"].sort(key=lambda et: _EVIDENCE_TIER_ORDER.get(et, 0), reverse=True)
+        lvl = skill_levels_map.get(ck, {}).get("level") or structured_levels.get(ck) or "unrated"
+        item["skill_level"] = lvl
+        item["proficiency_note"] = lvl if lvl != "unrated" else ""
 
     return inventory
 
@@ -3953,6 +4697,7 @@ def select_jd_relevant_skills(
         evid_types = list(entry.get("evidence_types") or ["profile_listed"])
         prim = entry.get("primary_evidence") or evid_types[0]
         facet = entry.get("facet") or "tools"
+        skill_level = entry.get("skill_level") or "unrated"
         note = entry.get("proficiency_note") or ""
         sources = list(entry.get("sources") or [])
 
@@ -3998,11 +4743,15 @@ def select_jd_relevant_skills(
         if ck in exp_skill_keys and dom_score >= 6.0:
             dom_score += 3.0
 
-        # 4. Explicit learning/conditional constraints (never blindly elevated)
-        note_adj = 0.0
-        if note == "learning":
-            note_adj = -2.5 if jd_score > 0 else -14.0
-        elif note == "conditional":
+        # 4. Explicit declared skill_level weighting (never elevate learning or unrated upward)
+        note_adj = {
+            "professional": 12.0,
+            "advanced": 8.0,
+            "intermediate": 3.0,
+            "unrated": 0.0,
+            "learning": -4.0 if jd_score > 0 else -14.0,
+        }.get(skill_level, 0.0)
+        if skill_level == "unrated" and note == "conditional":
             note_adj = 0.0 if jd_score > 0 else -12.0
 
         # Avoid pushing unrelated frontend styling into Data/AI/DevOps roles when JD doesn't ask for frontend
@@ -4019,14 +4768,20 @@ def select_jd_relevant_skills(
             "evidence_types": evid_types,
             "primary_evidence": prim,
             "sources": sources,
+            "skill_level": skill_level,
             "proficiency_note": note,
             "jd_match_tier": jd_match_tier,
             "score": total_score,
         })
 
-    # Deterministic descending sort: score, evidence tier, display name
+    # Deterministic descending sort: score, declared skill level, evidence tier, JD hit
     scored_rows.sort(
-        key=lambda r: (r["score"], _EVIDENCE_TIER_ORDER.get(r["primary_evidence"], 0), r["jd_match_tier"] != "none"),
+        key=lambda r: (
+            r["score"],
+            SKILL_LEVEL_ORDER.get(r.get("skill_level", "unrated"), 0),
+            _EVIDENCE_TIER_ORDER.get(r["primary_evidence"], 0),
+            r["jd_match_tier"] != "none",
+        ),
         reverse=True,
     )
 
@@ -4108,157 +4863,175 @@ def select_jd_relevant_skills(
     }
 
 
+def _classify_skill_taxonomy_bucket(canon_key: str, facet: str, skill_level: str) -> str:
+    """Map an allowed, non-banned skill into one of the 5 fixed taxonomy categories."""
+    lvl = str(skill_level or "unrated").strip().lower()
+    if lvl == "learning":
+        return "Currently Learning:"
+    if lvl == "professional":
+        return "Core:"
+    if canon_key in _TAXONOMY_FRONTEND_KEYS or facet == "frontend":
+        return "Frontend & Styling:"
+    if canon_key in _TAXONOMY_BACKEND_DB_KEYS or facet in ("backend", "database"):
+        return "Backend & Databases:"
+    return "Tools:"
+
+
+def _profile_skill_order_map(profile: Optional[Dict[str, Any]], inventory: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    """Build deterministic profile order lookup for tie-breaking."""
+    p = profile if isinstance(profile, dict) else {}
+    pos_map: Dict[str, int] = {}
+    idx = 0
+
+    def _mark(raw_name: Any) -> None:
+        nonlocal idx
+        s = str(raw_name or "").strip()
+        if not s:
+            return
+        ck, _, _ = normalize_skill_token(s)
+        if ck and ck not in pos_map:
+            pos_map[ck] = idx
+            idx += 1
+
+    raw_levels = p.get("skill_levels")
+    if isinstance(raw_levels, dict):
+        for k in raw_levels.keys():
+            _mark(k)
+    for se in (p.get("structured_skills") or []):
+        if isinstance(se, dict):
+            _mark(se.get("skill"))
+    for sk in (p.get("skills") or []):
+        _mark(sk)
+    for ck in inventory.keys():
+        if ck not in pos_map:
+            pos_map[ck] = idx
+            idx += 1
+    return pos_map
+
+
+def render_deterministic_skills_section(
+    profile: Optional[Dict[str, Any]],
+    jd_analysis: Optional[Dict[str, Any]] = None,
+    *,
+    job: Optional[Dict[str, Any]] = None,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+    restrict_to_keys: Optional[Set[str]] = None,
+) -> Dict[str, str]:
+    """Deterministically render Technical Skills from allowlisted skills into fixed non-empty taxonomy."""
+    p = profile if isinstance(profile, dict) else {}
+    inv = skill_inventory if skill_inventory is not None else build_skill_evidence_inventory(p)
+    if not inv:
+        return {}
+
+    from core.claims_validator import build_skill_allowlist
+
+    allowlist = build_skill_allowlist(p)
+    allowed_keys = set(allowlist.get("allowed_keys") or set()) or set(inv.keys())
+    jd = jd_analysis or analyze_job_description(
+        (job or {}).get("description", ""),
+        (job or {}).get("title", ""),
+        (job or {}).get("company", ""),
+    )
+    jd_keys = _extract_jd_skill_keys(jd, job=job, inventory=inv)
+    mand_keys = jd_keys["mandatory"]
+    pref_keys = jd_keys["preferred"]
+    other_keys = jd_keys["other"]
+    pos_map = _profile_skill_order_map(p, inv)
+
+    has_data_ai_jd = (
+        bool((jd.get("skills_by_category") or {}).get("data_ai"))
+        or "python" in jd_keys["all"]
+        or any(k in jd_keys["all"] for k in _DATA_AI_TOOL_KEYS)
+        or any(w in (jd.get("role_category") or "").lower() for w in ("data", "ai", "ml", "python"))
+    )
+    small_profile = len(inv) <= 10
+
+    buckets: Dict[str, List[Tuple[int, int, int, int, str]]] = {
+        cat: [] for cat in FIXED_SKILL_TAXONOMY
+    }
+    seen_keys: Set[str] = set()
+
+    for ck, entry in inv.items():
+        if ck not in allowed_keys or ck in seen_keys:
+            continue
+        if restrict_to_keys is not None and ck not in restrict_to_keys:
+            continue
+        disp = str(entry.get("display_name") or ck).strip()
+        if not disp or is_banned_skills_section_term(disp) or ck in _SKILLS_SECTION_BANNED_KEYS:
+            continue
+        if ck in _ABSTRACT_CONCEPT_KEYS and restrict_to_keys is None:
+            continue
+
+        if ck in mand_keys:
+            jd_rank = 3
+        elif ck in pref_keys:
+            jd_rank = 2
+        elif ck in other_keys:
+            jd_rank = 1
+        else:
+            jd_rank = 0
+
+        if ck in _DATA_AI_TOOL_KEYS and restrict_to_keys is None:
+            if jd_rank == 0 and not has_data_ai_jd and not small_profile:
+                continue
+
+        seen_keys.add(ck)
+        lvl = str(entry.get("skill_level") or "unrated").strip().lower()
+        fac = str(entry.get("facet") or "tools").strip().lower()
+        cat = _classify_skill_taxonomy_bucket(ck, fac, lvl)
+        lvl_rank = SKILL_LEVEL_ORDER.get(lvl, 0)
+        ev_rank = _EVIDENCE_TIER_ORDER.get(str(entry.get("primary_evidence") or "profile_listed"), 0)
+        neg_pos = -pos_map.get(ck, 9999)
+        buckets[cat].append((jd_rank, lvl_rank, ev_rank, neg_pos, disp))
+
+    rendered: Dict[str, str] = {}
+    for cat in FIXED_SKILL_TAXONOMY:
+        rows = buckets.get(cat) or []
+        if not rows:
+            continue
+        # Requirement #5: JD relevance first, then profile level, then evidence/profile order
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]), reverse=True)
+        rendered[cat] = ", ".join(r[4] for r in rows)
+    return rendered
+
+
 def build_dynamic_skill_categories(
     selected_rows: List[Dict[str, Any]],
     jd_analysis: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
-    """Organize selected skills dynamically into concise, role-appropriate, non-empty categories.
-
-    Guarantees:
-    - No empty categories
-    - No duplicate skills across categories
-    - Role-adaptive category names and ordering (no identical forced schema on every resume)
-    - Concise labels (<= 20 chars) compatible with ATS parsers and PDF column widths
-    """
+    """Group pre-scored skills deterministically using the fixed 5-category taxonomy without empty/banned items."""
     if not selected_rows:
         return {}
 
-    jd = jd_analysis or {}
-    role_cat = (jd.get("role_category") or "").lower()
-    by_cat = jd.get("skills_by_category") or {}
-    has_ai_jd = bool(by_cat.get("data_ai")) or "data" in role_cat or "ai" in role_cat
-    is_fe_jd = "frontend" in role_cat
-
-    buckets: Dict[str, List[Dict[str, Any]]] = {
-        "backend": [],
-        "frontend": [],
-        "database": [],
-        "data_ai": [],
-        "cloud_devops": [],
-        "tools": [],
-        "concepts": [],
+    buckets: Dict[str, List[Tuple[int, int, int, int, str]]] = {
+        cat: [] for cat in FIXED_SKILL_TAXONOMY
     }
     seen_keys: Set[str] = set()
-    for row in selected_rows:
-        ck = row["key"]
-        if ck in seen_keys:
+    for idx, row in enumerate(selected_rows):
+        ck = str(row.get("key") or "").strip()
+        disp = str(row.get("display") or row.get("display_name") or ck).strip()
+        if not ck or not disp or ck in seen_keys:
+            continue
+        if is_banned_skills_section_term(disp) or ck in _SKILLS_SECTION_BANNED_KEYS:
             continue
         seen_keys.add(ck)
-        fac = row.get("facet") or "tools"
-        if fac not in buckets:
-            fac = "tools"
-        buckets[fac].append(row)
-
-    # Merge tiny adjacent buckets dynamically to avoid 1-item orphan categories
-    # Combine tools + cloud_devops when neither is large cloud infrastructure
-    has_heavy_cloud = any(r["key"] in {"docker", "kubernetes", "aws", "gcp", "azure", "linux", "ci_cd"} for r in buckets["cloud_devops"])
-    if not has_heavy_cloud and (buckets["cloud_devops"] or buckets["tools"]):
-        merged_tools = buckets["cloud_devops"] + buckets["tools"]
-        buckets["tools_merged"] = merged_tools
-        buckets["cloud_devops"] = []
-        buckets["tools"] = []
-    else:
-        buckets["tools_merged"] = []
-
-    # On Data/AI-heavy roles without strong frontend/concept lists, merge single concept into tools if tiny
-    if len(buckets["concepts"]) == 1 and len([b for b in buckets.values() if b]) >= 4:
-        target_b = "tools_merged" if buckets["tools_merged"] else "tools"
-        buckets[target_b].extend(buckets["concepts"])
-        buckets["concepts"] = []
-
-    def _label_for_bucket(b_key: str, rows: List[Dict[str, Any]]) -> str:
-        keys = {r["key"] for r in rows}
-        if b_key == "backend":
-            if "python" in keys and (has_ai_jd or "php" not in keys):
-                return "Python & Backend:"
-            if is_fe_jd and "rest_apis" in keys and len(rows) <= 3:
-                return "APIs & Backend:"
-            return "Backend & APIs:"
-        if b_key == "frontend":
-            return "Frontend & UI:"
-        if b_key == "database":
-            has_sql = bool(keys & {"mysql", "postgresql", "sqlite", "sql", "ms_sql"})
-            has_extra = bool(keys & {"phpmyadmin", "mongoose", "redis", "firebase"})
-            if has_sql and not has_extra:
-                return "Databases & SQL:"
-            if len(rows) <= 2 and not has_extra:
-                return "Databases:"
-            return "Database & Storage:"
-        if b_key == "data_ai":
-            has_ai = bool(keys & {"gemini_api", "openai_api", "machine_learning", "deep_learning", "scikit_learn", "tensorflow", "pytorch", "artificial_intelligence"})
-            has_data = bool(keys & {"pandas", "numpy", "matplotlib", "data_analysis", "data_science", "power_bi", "tableau"})
-            if has_ai and has_data:
-                return "AI, ML & Data:"
-            if has_ai:
-                return "AI & ML:"
-            return "Data & Analytics:"
-        if b_key == "cloud_devops":
-            return "Cloud & DevOps:"
-        if b_key == "tools":
-            return "Tools & Libraries:"
-        if b_key == "tools_merged":
-            if has_ai_jd or "playwright" in keys:
-                return "Tools & Automation:"
-            if any(k in keys for k in ("phpmailer", "phpoffice", "composer", "xampp")):
-                return "Tools & Libraries:"
-            return "Tools & Workflow:"
-        if b_key == "concepts":
-            if is_fe_jd or bool(keys & {"ajax", "responsive_design", "accessibility", "seo"}):
-                return "Web & Concepts:"
-            return "Core Concepts:"
-        return "Technical Skills:"
-
-    # Score each non-empty bucket to order categories by JD relevance
-    bucket_entries: List[Tuple[float, int, str, List[Dict[str, Any]]]] = []
-    default_order = {"frontend": 1, "backend": 2, "data_ai": 3, "database": 4, "cloud_devops": 5, "tools_merged": 6, "tools": 7, "concepts": 8}
-
-    for b_key, rows in buckets.items():
-        if not rows:
-            continue
-        # Sort within each category: JD match tier -> evidence tier -> score
-        rows_sorted = sorted(
-            rows,
-            key=lambda r: (
-                {"mandatory": 3, "preferred": 2, "mentioned": 1, "none": 0}.get(r["jd_match_tier"], 0),
-                _EVIDENCE_TIER_ORDER.get(r["primary_evidence"], 0),
-                r["score"],
-            ),
-            reverse=True,
+        lvl = str(row.get("skill_level") or "unrated").strip().lower()
+        fac = str(row.get("facet") or "tools").strip().lower()
+        cat = _classify_skill_taxonomy_bucket(ck, fac, lvl)
+        jd_rank = {"mandatory": 3, "preferred": 2, "mentioned": 1, "none": 0}.get(
+            str(row.get("jd_match_tier") or "none"), 0
         )
-        # Keep category line crisp (~6-7 skills max per row unless small profile)
-        capped_rows = rows_sorted[:7]
-        avg_top = sum(r["score"] for r in capped_rows[:3]) / max(1, len(capped_rows[:3]))
-        jd_hits = sum(1 for r in capped_rows if r["jd_match_tier"] != "none")
-        # Frontend boost on frontend JD, Python/AI boost on Data/AI JD
-        role_boost = 0.0
-        if is_fe_jd and b_key == "frontend":
-            role_boost += 25.0
-        elif has_ai_jd and b_key in ("data_ai", "backend"):
-            role_boost += 20.0
-        elif "backend" in role_cat and b_key in ("backend", "database"):
-            role_boost += 18.0
-        bucket_score = avg_top + (jd_hits * 12.0) + role_boost
-        bucket_entries.append((bucket_score, -default_order.get(b_key, 9), _label_for_bucket(b_key, capped_rows), capped_rows))
-
-    bucket_entries.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        lvl_rank = SKILL_LEVEL_ORDER.get(lvl, 0)
+        ev_rank = _EVIDENCE_TIER_ORDER.get(str(row.get("primary_evidence") or "profile_listed"), 0)
+        buckets[cat].append((jd_rank, lvl_rank, ev_rank, -idx, disp))
 
     formatted: Dict[str, str] = {}
-    used_displays: Set[str] = set()
-    for _, _, label, rows in bucket_entries:
-        items: List[str] = []
-        for r in rows:
-            d = str(r["display"]).strip()
-            if d and d.lower() not in used_displays:
-                used_displays.add(d.lower())
-                items.append(d)
-        if items:
-            if label in formatted:
-                # Merge cleanly if two buckets resolved to the same label
-                prev = [x.strip() for x in formatted[label].split(",") if x.strip()]
-                formatted[label] = ", ".join(prev + items)
-            else:
-                formatted[label] = ", ".join(items)
-
+    for cat in FIXED_SKILL_TAXONOMY:
+        rows = buckets.get(cat) or []
+        if not rows:
+            continue
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]), reverse=True)
+        formatted[cat] = ", ".join(r[4] for r in rows)
     return formatted
 
 
@@ -4271,7 +5044,7 @@ def select_and_categorize_skills(
     clean_exps: Optional[List[Dict[str, Any]]] = None,
     max_skills: int = 15,
 ) -> Dict[str, Any]:
-    """Full evidence-aware dynamic skills selection and categorization pipeline."""
+    """Deterministic allowlist-only skills selection and fixed-taxonomy categorization."""
     inventory = build_skill_evidence_inventory(profile)
     jd = jd_analysis or analyze_job_description(
         (job or {}).get("description", ""),
@@ -4286,7 +5059,12 @@ def select_and_categorize_skills(
         clean_exps=clean_exps,
         max_skills=max_skills,
     )
-    categorized = build_dynamic_skill_categories(sel["selected"], jd)
+    categorized = render_deterministic_skills_section(
+        profile,
+        jd_analysis=jd,
+        job=job,
+        skill_inventory=inventory,
+    )
     return {
         "categorized_skills": categorized,
         "selected": sel["selected"],
@@ -4294,6 +5072,485 @@ def select_and_categorize_skills(
         "jd_only_missing": sel["jd_only_missing"],
         "inventory": inventory,
     }
+
+
+_ELEVATED_CATEGORY_RE = re.compile(
+    r"\b(?:advanced|expert(?:ise)?|mastery|professional|strong|core\s+expertise)\b",
+    re.I,
+)
+_ELEVATED_FOR_LEARNING_RE = re.compile(
+    r"\b(?:advanced|expert(?:ise)?|mastery|mastered|proficient|proficiency|strong|extensive|"
+    r"deep\s+(?:experience|knowledge|expertise)|production[- ]grade|production\s+mastery|"
+    r"senior[- ]level|lead(?:ing)?|architect(?:ed|ing)?|specialized|specializing)\b",
+    re.I,
+)
+_ELEVATED_FOR_INTERMEDIATE_RE = re.compile(
+    r"\b(?:expert(?:ise)?|mastery|mastered|senior[- ]level|principal|architect[- ]level|deep\s+expertise)\b",
+    re.I,
+)
+_LEARNING_QUALIFIER_RE = re.compile(
+    r"\b(?:learning|beginner|basic|foundational|introductory|exposure|familiar(?:ity)?|exploring)\b",
+    re.I,
+)
+_CERT_CLAIM_PATTERNS: Tuple[re.Pattern, ...] = (
+    re.compile(r"\b(?:aws\s+certified(?:\s+[a-z0-9\-]+){0,4}|google\s+cloud\s+certified(?:\s+[a-z0-9\-]+){0,4}|azure\s+certified(?:\s+[a-z0-9\-]+){0,4})\b", re.I),
+    re.compile(r"\b(?:oracle\s+certified(?:\s+[a-z0-9\-]+){0,4}|microsoft\s+certified(?:\s+[a-z0-9\-]+){0,4}|comptia\s+[a-z0-9+]+)\b", re.I),
+    re.compile(r"\b(?:pmp|cpa|cfa|cissp|csm|cka|ckad|scrum\s+master\s+certified)\b", re.I),
+    re.compile(r"\bcertified\s+(?:in\s+)?[a-z0-9.+#\-]+(?:\s+[a-z0-9.+#\-]+){0,3}\b", re.I),
+    re.compile(r"\b[a-z0-9.+#\-]+(?:\s+[a-z0-9.+#\-]+){0,2}\s+(?:certification|certificate)\b", re.I),
+)
+
+
+def _custom_inventory_lookup(skill_inventory: Optional[Dict[str, Dict[str, Any]]]) -> Dict[str, Tuple[str, str]]:
+    out: Dict[str, Tuple[str, str]] = {}
+    for ck, entry in (skill_inventory or {}).items():
+        if ck not in _SKILL_SPEC_BY_KEY and entry.get("display_name"):
+            out[ck] = (str(entry["display_name"]), str(entry.get("facet") or "tools"))
+    return out
+
+
+def check_skill_level_inflation(
+    text_blob: str,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]],
+    categorized_skills: Any = None,
+) -> List[Dict[str, str]]:
+    """Detect claims elevating learning/unrated/intermediate skills beyond their declared skill_levels."""
+    inv = skill_inventory or {}
+    if not inv:
+        return []
+
+    violations: List[Dict[str, str]] = []
+    seen_sigs: Set[Tuple[str, str]] = set()
+    custom_lookup = _custom_inventory_lookup(inv)
+
+    if text_blob:
+        clauses = [c.strip() for c in re.split(r"[.;\n]+|,\s*(?=(?:with|while|and\s+(?:basic|learning|beginner|foundational|familiarity)))", str(text_blob), flags=re.I) if c.strip()]
+        for clause in clauses:
+            hits = _extract_canonical_skills_from_text(clause, extra_custom_keys=custom_lookup)
+            if not hits:
+                continue
+            for ck, cdisp, _ in hits:
+                entry = inv.get(ck)
+                if not entry:
+                    continue
+                lvl = entry.get("skill_level") or "unrated"
+                if lvl not in ("learning", "unrated", "intermediate"):
+                    continue
+                # Check local sub-clause/window around the skill token so "Proficient in PHP, basic Laravel" passes
+                m_tok = re.search(rf"(?<!\w){re.escape(cdisp)}(?!\w)", clause, re.I)
+                pos = m_tok.start() if m_tok else 0
+                win_start = max(0, pos - 48)
+                win_end = min(len(clause), (m_tok.end() if m_tok else pos + len(cdisp)) + 48)
+                window = clause[win_start:win_end]
+                # Trim window at sibling clause separators before checking qualifiers
+                if "," in window and m_tok:
+                    rel_pos = pos - win_start
+                    left_comma = window.rfind(",", 0, rel_pos)
+                    right_comma = window.find(",", rel_pos + len(cdisp))
+                    sub_l = left_comma + 1 if left_comma != -1 else 0
+                    sub_r = right_comma if right_comma != -1 else len(window)
+                    local_span = window[sub_l:sub_r]
+                else:
+                    local_span = window
+
+                if lvl in ("learning", "unrated"):
+                    # Either local span around token OR single-skill clause with elevated claim & no learning qualifier
+                    target_span = local_span if len(hits) > 1 else clause
+                    if _ELEVATED_FOR_LEARNING_RE.search(target_span) and not _LEARNING_QUALIFIER_RE.search(target_span):
+                        sig = (ck, lvl)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            violations.append({
+                                "skill": entry.get("display_name") or cdisp,
+                                "actual_level": lvl,
+                                "reason": f"'{entry.get('display_name') or cdisp}' ({lvl}) cannot be presented as advanced/proficient",
+                            })
+                elif lvl == "intermediate":
+                    target_span = local_span if len(hits) > 1 else clause
+                    if _ELEVATED_FOR_INTERMEDIATE_RE.search(target_span):
+                        sig = (ck, lvl)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            violations.append({
+                                "skill": entry.get("display_name") or cdisp,
+                                "actual_level": lvl,
+                                "reason": f"'{entry.get('display_name') or cdisp}' (intermediate) cannot be presented as expert/mastery",
+                            })
+
+    if isinstance(categorized_skills, dict):
+        for cat_lbl, raw_val in categorized_skills.items():
+            lbl_str = str(cat_lbl or "")
+            if not _ELEVATED_CATEGORY_RE.search(lbl_str):
+                continue
+            tokens = raw_val if isinstance(raw_val, list) else re.split(r"[,|]", str(raw_val or ""))
+            for tok in tokens:
+                ck, cdisp, _ = normalize_skill_token(str(tok or ""))
+                entry = inv.get(ck)
+                if not entry:
+                    continue
+                lvl = entry.get("skill_level") or "unrated"
+                if lvl in ("learning", "unrated") and (ck, "category") not in seen_sigs:
+                    seen_sigs.add((ck, "category"))
+                    violations.append({
+                        "skill": entry.get("display_name") or cdisp,
+                        "actual_level": lvl,
+                        "reason": f"Category '{lbl_str}' elevates '{entry.get('display_name') or cdisp}' ({lvl})",
+                    })
+
+    return violations
+
+
+def check_certifications_grounded(
+    text_blob: str,
+    profile: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Return unverified certification/license claims appearing in text_blob."""
+    if not text_blob:
+        return []
+    p = profile if isinstance(profile, dict) else {}
+    verified_blobs: List[str] = []
+    for raw_c in (p.get("certifications") or p.get("licenses") or []):
+        nm = str(raw_c.get("name") if isinstance(raw_c, dict) else raw_c or "").strip()
+        if nm:
+            verified_blobs.append(nm.lower())
+    rt = redact_confidential_resume_text(str(p.get("resume_text") or ""), p)
+    m_sec = re.search(
+        r"(?im)^[ \t]*(?:\d+[\.\)]\s*)?(?:certifications?|licenses?(?:\s*&\s*certifications?)?)\s*[:\-–—]?\s*$\n(.*?)(?=\n[ \t]*(?:education|experience|skills|projects|summary)\b|\Z)",
+        rt,
+        re.DOTALL,
+    )
+    if m_sec:
+        for ln in m_sec.group(1).splitlines():
+            clean = ln.strip("•-*‣▪ \t")
+            if clean and not _SKILL_GUARDRAIL_LINE_RE.search(clean) and not re.search(r"\b(?:incomplete|never|do\s+not)\b", clean, re.I):
+                verified_blobs.append(clean.lower())
+    verified_blob = " | ".join(verified_blobs)
+
+    unverified: List[str] = []
+    seen: Set[str] = set()
+    for pat in _CERT_CLAIM_PATTERNS:
+        for m in pat.finditer(text_blob):
+            claim = re.sub(r"\s+", " ", m.group(0)).strip(" .,:;")
+            cl_low = claim.lower()
+            if cl_low in {"certificate", "certification"} or len(cl_low) < 3:
+                continue
+            if cl_low in verified_blob or any(v and (v in cl_low or cl_low in v) for v in verified_blobs):
+                continue
+            if cl_low not in seen:
+                seen.add(cl_low)
+                unverified.append(claim)
+    return unverified
+
+
+def check_unrated_skills_in_title_or_summary(
+    title: str,
+    summary: str,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]],
+) -> List[str]:
+    """Return display names of profile skills with skill_level == 'unrated' found in title or summary."""
+    inv = skill_inventory or {}
+    if not inv:
+        return []
+    blob = f"{title or ''}\n{summary or ''}".strip()
+    if not blob:
+        return []
+    custom_lookup = _custom_inventory_lookup(inv)
+    found: List[str] = []
+    seen: Set[str] = set()
+    for ck, cdisp, _ in _extract_canonical_skills_from_text(blob, extra_custom_keys=custom_lookup):
+        entry = inv.get(ck)
+        if entry and entry.get("skill_level", "unrated") == "unrated":
+            disp = str(entry.get("display_name") or cdisp)
+            if ck not in seen:
+                seen.add(ck)
+                found.append(disp)
+    return found
+
+
+def _build_grounded_fallback_summary(
+    role_title: str,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]],
+    jd_analysis: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build a truthful summary referencing ONLY rated verified skills (professional/advanced/intermediate)."""
+    inv = skill_inventory or {}
+    jd = jd_analysis or {}
+    jd_keys = {normalize_skill_token(s)[0] for s in (jd.get("all_skills") or []) if normalize_skill_token(s)[0]}
+    candidates = [
+        e for e in inv.values()
+        if e.get("skill_level") in ("professional", "advanced", "intermediate")
+    ]
+    candidates.sort(
+        key=lambda e: (
+            1 if e.get("key") in jd_keys else 0,
+            SKILL_LEVEL_ORDER.get(e.get("skill_level", "unrated"), 0),
+            _EVIDENCE_TIER_ORDER.get(e.get("primary_evidence", "profile_listed"), 0),
+        ),
+        reverse=True,
+    )
+    top_names = [str(e.get("display_name") or "").strip() for e in candidates[:4] if e.get("display_name")]
+    skill_phrase = ", ".join(top_names) if top_names else "modern web technologies"
+    clean_role = str(role_title or "").strip() or "Full-Stack Developer"
+    return (
+        f"{clean_role} with verified experience building responsive, maintainable web applications. "
+        f"Hands-on background in {skill_phrase} and full-lifecycle software delivery."
+    )
+
+
+def _header_eligible_skill_order(
+    profile: Optional[Dict[str, Any]],
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """Return (inventory, ordered eligible non-learning, non-unrated skill keys)."""
+    p = profile if isinstance(profile, dict) else {}
+    inv = skill_inventory if skill_inventory is not None else build_skill_evidence_inventory(p)
+    pos_map: Dict[str, int] = {}
+    idx = 0
+
+    def _mark(raw_name: Any) -> None:
+        nonlocal idx
+        s = str(raw_name or "").strip()
+        if not s:
+            return
+        ck, _, _ = normalize_skill_token(s)
+        if ck and ck not in pos_map:
+            pos_map[ck] = idx
+            idx += 1
+
+    raw_levels = p.get("skill_levels")
+    if isinstance(raw_levels, dict):
+        for k in raw_levels.keys():
+            _mark(k)
+    elif isinstance(raw_levels, list):
+        for item in raw_levels:
+            if isinstance(item, dict):
+                _mark(item.get("skill") or item.get("name"))
+    for se in (p.get("structured_skills") or []):
+        if isinstance(se, dict):
+            _mark(se.get("skill"))
+    for sk in (p.get("skills") or []):
+        _mark(sk)
+    for ck in inv.keys():
+        if ck not in pos_map:
+            pos_map[ck] = idx
+            idx += 1
+
+    eligible_keys = [
+        ck for ck, entry in inv.items()
+        if entry.get("skill_level") in ("professional", "advanced", "intermediate")
+    ]
+    eligible_keys.sort(
+        key=lambda ck: (
+            -SKILL_LEVEL_ORDER.get(inv[ck].get("skill_level", "unrated"), 0),
+            pos_map.get(ck, 9999),
+            -_EVIDENCE_TIER_ORDER.get(inv[ck].get("primary_evidence", "profile_listed"), 0),
+        )
+    )
+    return inv, eligible_keys
+
+
+def build_header_role_title(
+    profile: Optional[Dict[str, Any]],
+    job: Optional[Dict[str, Any]] = None,
+    jd_analysis: Optional[Dict[str, Any]] = None,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
+    """Build fixed header title 'Full Stack Developer (<up to 3 skills>)' from JD ∩ profile allowlist.
+
+    Rules:
+    - Fixed template: 'Full Stack Developer (<up to 3 skills>)'.
+    - Skills come from the intersection of JD keywords and non-learning, non-unrated
+      profile allowlist skills, ordered by profile level (professional first).
+    - If fewer than 3 skills intersect (including empty intersection), backfill from
+      the profile's highest-rated eligible default skills (up to 3).
+    - Never include learning-level skills (e.g., Laravel, Express.js, MongoDB),
+      unrated skills, company names, raw JD title text, or missing frameworks.
+    """
+    p = profile if isinstance(profile, dict) else {}
+    j = job if isinstance(job, dict) else {}
+    jd = jd_analysis if isinstance(jd_analysis, dict) else {}
+    inv, ordered_eligible = _header_eligible_skill_order(p, skill_inventory)
+    if not ordered_eligible:
+        return "Full Stack Developer"
+
+    from core.claims_validator import build_skill_allowlist, extract_terms_from_section, resolve_term_to_canonical
+
+    allowlist = build_skill_allowlist(p)
+    eligible_set = set(ordered_eligible)
+    profile_rank = {ck: i for i, ck in enumerate(ordered_eligible)}
+
+    jd_key_pos: Dict[str, int] = {}
+    pos = 0
+
+    def _add_jd_key(raw_term: Any) -> None:
+        nonlocal pos
+        s = str(raw_term or "").strip()
+        if not s:
+            return
+        ck, _ = resolve_term_to_canonical(s, allowlist)
+        if not ck:
+            ck, _, _ = normalize_skill_token(s)
+        if ck and ck in eligible_set and ck not in jd_key_pos:
+            jd_key_pos[ck] = pos
+            pos += 1
+
+    for tier_key in ("mandatory_skills", "important_skills", "preferred_skills", "all_skills"):
+        for item in (jd.get(tier_key) or []):
+            _add_jd_key(item)
+
+    raw_job_skills = j.get("extracted_skills") or j.get("skills") or []
+    if isinstance(raw_job_skills, str):
+        for part in raw_job_skills.split(","):
+            _add_jd_key(part)
+    elif isinstance(raw_job_skills, list):
+        for item in raw_job_skills:
+            _add_jd_key(item)
+
+    jd_blob = "\n".join(
+        str(x or "")
+        for x in (j.get("title"), jd.get("title"), j.get("description"), jd.get("raw_text"))
+        if x
+    )
+    if jd_blob.strip():
+        for hit in extract_terms_from_section(jd_blob, allowlist=allowlist):
+            ck = hit.get("key") or ""
+            if ck in eligible_set and ck not in jd_key_pos:
+                jd_key_pos[ck] = pos
+                pos += 1
+
+    matched_keys = [ck for ck in ordered_eligible if ck in jd_key_pos]
+    matched_keys.sort(
+        key=lambda ck: (
+            -SKILL_LEVEL_ORDER.get(inv[ck].get("skill_level", "unrated"), 0),
+            profile_rank.get(ck, 9999),
+            jd_key_pos.get(ck, 9999),
+        )
+    )
+    selected: List[str] = matched_keys[:3]
+    for ck in ordered_eligible:
+        if len(selected) >= 3:
+            break
+        if ck not in selected:
+            selected.append(ck)
+
+    # Order final <=3 skills by profile level (professional first), breaking equal-level ties by profile core priority
+    selected.sort(
+        key=lambda ck: (
+            -SKILL_LEVEL_ORDER.get(inv[ck].get("skill_level", "unrated"), 0),
+            profile_rank.get(ck, 9999),
+            0 if ck in jd_key_pos else 1,
+        )
+    )
+    k2d = allowlist.get("key_to_display") or {}
+    names = [str(inv[ck].get("display_name") or k2d.get(ck) or ck).strip() for ck in selected[:3]]
+    return f"Full Stack Developer ({', '.join(names)})" if names else "Full Stack Developer"
+
+
+def sanitize_title_against_profile(
+    title: str,
+    profile: Optional[Dict[str, Any]] = None,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    job: Optional[Dict[str, Any]] = None,
+    jd_analysis: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Enforce the fixed header template and strip unverified/learning/company/JD title text."""
+    p = profile if isinstance(profile, dict) else {}
+    inv = skill_inventory if skill_inventory is not None else build_skill_evidence_inventory(p)
+    cand = re.sub(r"\s+", " ", str(title or "").strip())
+    custom_lookup = _custom_inventory_lookup(inv)
+
+    m = re.match(r"^Full Stack Developer \(([^()]+)\)$", cand)
+    if m and not check_confidential_mentions(cand, p):
+        j = job if isinstance(job, dict) else {}
+        comp = str(j.get("company") or "").strip()
+        if not (comp and len(comp) >= 2 and comp.lower() in cand.lower()):
+            raw_items = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            if 1 <= len(raw_items) <= 3:
+                items_ok = True
+                for item in raw_items:
+                    ck, _, _ = normalize_skill_token(item)
+                    entry = inv.get(ck)
+                    if not entry or entry.get("skill_level") in ("unrated", "learning"):
+                        items_ok = False
+                        break
+                hits = _extract_canonical_skills_from_text(m.group(1), extra_custom_keys=custom_lookup)
+                if items_ok and all(
+                    inv.get(ck) and inv[ck].get("skill_level") not in ("unrated", "learning")
+                    for ck, _, _ in hits
+                ):
+                    return cand
+
+    return build_header_role_title(p, job=job, jd_analysis=jd_analysis, skill_inventory=inv)
+
+
+def sanitize_summary_against_profile(
+    summary: str,
+    profile: Optional[Dict[str, Any]] = None,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+    jd_analysis: Optional[Dict[str, Any]] = None,
+    role_title: str = "",
+) -> Tuple[str, List[str]]:
+    """Strip sentences containing absent JD skills, unrated skills, inflated levels, certs, or confidential leaks."""
+    p = profile if isinstance(profile, dict) else {}
+    inv = skill_inventory if skill_inventory is not None else build_skill_evidence_inventory(p)
+    raw = str(summary or "").strip()
+    if not raw:
+        return _build_grounded_fallback_summary(role_title or p.get("base_role", "Full-Stack Developer"), inv, jd_analysis), []
+
+    custom_lookup = _custom_inventory_lookup(inv)
+    allowed_keys = set(inv.keys())
+    removed: List[str] = []
+    kept_sentences: List[str] = []
+
+    for sent in [s.strip() for s in re.split(r"(?<=[.!?])\s+", raw) if s.strip()]:
+        bad_reasons: List[str] = []
+        if check_confidential_mentions(sent, p):
+            bad_reasons.append("confidential reference")
+        if check_certifications_grounded(sent, p):
+            bad_reasons.append("unverified certification")
+        if check_skill_level_inflation(sent, inv):
+            bad_reasons.append("skill-level inflation")
+        for ck, cdisp, _ in _extract_canonical_skills_from_text(sent, extra_custom_keys=custom_lookup):
+            if ck not in allowed_keys:
+                bad_reasons.append(f"unverified JD skill ({cdisp})")
+            elif inv[ck].get("skill_level", "unrated") == "unrated":
+                bad_reasons.append(f"unrated skill in summary ({cdisp})")
+        if bad_reasons:
+            removed.extend(bad_reasons)
+        else:
+            kept_sentences.append(sent)
+
+    if kept_sentences:
+        return " ".join(kept_sentences), list(dict.fromkeys(removed))
+    fallback = _build_grounded_fallback_summary(
+        sanitize_title_against_profile(role_title or p.get("base_role", "Full-Stack Developer"), p, inv),
+        inv,
+        jd_analysis,
+    )
+    return fallback, list(dict.fromkeys(removed))
+
+
+def sanitize_cover_line_against_profile(
+    cover_line: str,
+    profile: Optional[Dict[str, Any]] = None,
+    skill_inventory: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> str:
+    """Ensure cover hook never mentions absent JD skills, confidential clients, unverified certs, or inflated levels."""
+    raw = str(cover_line or "").strip()
+    if not raw:
+        return ""
+    p = profile if isinstance(profile, dict) else {}
+    inv = skill_inventory if skill_inventory is not None else build_skill_evidence_inventory(p)
+    custom_lookup = _custom_inventory_lookup(inv)
+    if (
+        check_confidential_mentions(raw, p)
+        or check_certifications_grounded(raw, p)
+        or check_skill_level_inflation(raw, inv)
+        or any(ck not in inv for ck, _, _ in _extract_canonical_skills_from_text(raw, extra_custom_keys=custom_lookup))
+    ):
+        return "Excited to contribute verified full-stack engineering experience and reliable execution to your team."
+    return raw
 
 
 def validate_and_sanitize_categorized_skills(
@@ -4304,24 +5561,24 @@ def validate_and_sanitize_categorized_skills(
     job: Optional[Dict[str, Any]] = None,
     fallback_on_empty: bool = True,
 ) -> Tuple[Dict[str, str], Dict[str, Any]]:
-    """Deterministically validate AI-generated or edited categorized_skills against candidate evidence.
+    """Deterministically validate categorized_skills and re-render via the fixed 5-category taxonomy.
 
-    - Normalizes skill names and resolves safe aliases against canonical inventory.
-    - Rejects any skill absent from the candidate's verified inventory (including JD-only skills).
-    - Removes duplicate skills across categories and eliminates empty categories.
-    - Falls back to evidence-based deterministic categorization if nothing valid survives.
+    - Rejects unverified skills, CI/CD, and banned non-skills (CRUD, REST phrasing, soft skills).
+    - Removes duplicate skills and drops empty or non-allowlisted categories (e.g. Cloud & DevOps).
+    - Orders skills by JD relevance first, then profile level within each fixed taxonomy category.
     """
     inventory = build_skill_evidence_inventory(profile)
     report: Dict[str, Any] = {
         "kept": [],
         "rejected_unverified": [],
+        "banned_non_skills": [],
         "duplicates_removed": [],
         "empty_categories_dropped": [],
+        "level_claims_sanitized": [],
         "fallback_used": False,
     }
 
     if not inventory:
-        # Candidate genuinely has no verified/profile skills; never invent defaults
         if isinstance(ai_cat_skills, dict):
             for cv in ai_cat_skills.values():
                 tokens = cv if isinstance(cv, list) else [x.strip() for x in str(cv or "").split(",") if x.strip()]
@@ -4330,7 +5587,7 @@ def validate_and_sanitize_categorized_skills(
                         report["rejected_unverified"].append(str(tok).strip())
         return {}, report
 
-    sanitized: Dict[str, str] = {}
+    kept_keys: Set[str] = set()
     seen_keys: Set[str] = set()
 
     if isinstance(ai_cat_skills, dict):
@@ -4342,20 +5599,24 @@ def validate_and_sanitize_categorized_skills(
                 cat_label = f"{cat_label}:"
 
             tokens = raw_val if isinstance(raw_val, list) else re.split(r"[,|]", str(raw_val or ""))
-            kept_items: List[str] = []
+            cat_kept_keys: List[str] = []
 
             for raw_tok in tokens:
                 tok = re.sub(r"\s+", " ", str(raw_tok or "")).strip(" •-*‣▪\t")
                 if not tok:
                     continue
-                # Strip inline evidence/proficiency clutter if an AI emitted "(Beginner)" or "90%"
-                tok_clean = re.sub(r"\s*\([^)]*(?:beginner|learning|intermediate|advanced|professional|project|education|profile|\d+%)[^)]*\)", "", tok, flags=re.I).strip()
+                tok_clean = re.sub(r"\s*\([^)]*(?:beginner|learning|intermediate|advanced|professional|unrated|project|education|profile|\d+%)[^)]*\)", "", tok, flags=re.I).strip()
                 tok_clean = re.sub(r"\s+\d{1,3}%\s*$", "", tok_clean).strip()
                 if not tok_clean:
                     continue
 
+                if is_banned_skills_section_term(tok_clean):
+                    report["banned_non_skills"].append(tok_clean)
+                    report["rejected_unverified"].append(tok_clean)
+                    continue
+
                 ck, cdisp, _ = normalize_skill_token(tok_clean)
-                if not ck or ck not in inventory:
+                if not ck or ck not in inventory or ck in _SKILLS_SECTION_BANNED_KEYS:
                     report["rejected_unverified"].append(tok_clean)
                     continue
 
@@ -4364,31 +5625,43 @@ def validate_and_sanitize_categorized_skills(
                     continue
 
                 seen_keys.add(ck)
+                kept_keys.add(ck)
+                cat_kept_keys.append(ck)
                 matched_entry = inventory[ck]
                 final_disp = _choose_skill_display(matched_entry, jd_display=tok_clean)
-                kept_items.append(final_disp)
                 report["kept"].append({
                     "skill": final_disp,
                     "key": ck,
+                    "skill_level": matched_entry.get("skill_level", "unrated"),
                     "primary_evidence": matched_entry["primary_evidence"],
                     "sources": matched_entry["sources"],
                 })
 
-            if kept_items:
-                if cat_label in sanitized:
-                    existing_items = [x.strip() for x in sanitized[cat_label].split(",") if x.strip()]
-                    sanitized[cat_label] = ", ".join(existing_items + kept_items)
-                else:
-                    sanitized[cat_label] = ", ".join(kept_items)
+            if cat_kept_keys:
+                kept_levels = [inventory[ck].get("skill_level", "unrated") for ck in cat_kept_keys]
+                if _ELEVATED_CATEGORY_RE.search(cat_label) and any(lvl in ("learning", "unrated") for lvl in kept_levels):
+                    report["level_claims_sanitized"].append(cat_label)
             else:
                 report["empty_categories_dropped"].append(cat_label)
 
-    if not sanitized and fallback_on_empty:
-        dyn = select_and_categorize_skills(profile, jd_analysis=jd_analysis, job=job)
-        sanitized = dyn["categorized_skills"]
-        report["fallback_used"] = True
+    if fallback_on_empty:
+        rendered = render_deterministic_skills_section(
+            profile, jd_analysis=jd_analysis, job=job, skill_inventory=inventory
+        )
+        if not kept_keys:
+            report["fallback_used"] = True
+        return rendered, report
 
-    return sanitized, report
+    if not kept_keys:
+        return {}, report
+
+    return render_deterministic_skills_section(
+        profile,
+        jd_analysis=jd_analysis,
+        job=job,
+        skill_inventory=inventory,
+        restrict_to_keys=kept_keys,
+    ), report
 
 
 def check_skills_grounded_in_profile(
@@ -4396,6 +5669,7 @@ def check_skills_grounded_in_profile(
     *,
     categorized_skills: Any = None,
     text_blob: str = "",
+    extra_forbidden_terms: Optional[List[str]] = None,
 ) -> List[str]:
     """Return sorted list of unverified/absent technology tokens detected in categorized_skills or text."""
     inventory = build_skill_evidence_inventory(profile)
@@ -4403,7 +5677,7 @@ def check_skills_grounded_in_profile(
     outside: List[str] = []
     seen_out: Set[str] = set()
 
-    # 1. Inspect categorized_skills tokens strictly
+    # 1. Inspect categorized_skills tokens strictly (allowlist + non-skill ban list)
     if isinstance(categorized_skills, dict):
         for raw_val in categorized_skills.values():
             tokens = raw_val if isinstance(raw_val, list) else re.split(r"[,|]", str(raw_val or ""))
@@ -4411,18 +5685,33 @@ def check_skills_grounded_in_profile(
                 t_s = str(tok or "").strip()
                 if not t_s:
                     continue
+                if is_banned_skills_section_term(t_s):
+                    if t_s.lower() not in seen_out:
+                        seen_out.add(t_s.lower())
+                        outside.append(t_s)
+                    continue
                 ck, _, _ = normalize_skill_token(t_s)
-                if not ck or ck not in allowed_keys:
+                if not ck or ck not in allowed_keys or ck in _SKILLS_SECTION_BANNED_KEYS:
                     if t_s.lower() not in seen_out:
                         seen_out.add(t_s.lower())
                         outside.append(t_s)
 
-    # 2. Inspect summary/bullets prose against canonical tech vocabulary
+    # 2. Inspect summary/bullets prose against canonical tech vocabulary & explicit missing terms
     if text_blob:
         for ck, cdisp, _ in _extract_canonical_skills_from_text(text_blob):
             if ck not in allowed_keys and cdisp.lower() not in seen_out:
                 seen_out.add(cdisp.lower())
                 outside.append(cdisp)
+        for term in (extra_forbidden_terms or []):
+            t_s = str(term or "").strip()
+            if len(t_s) < 2:
+                continue
+            ck_t, _, _ = normalize_skill_token(t_s)
+            if ck_t in allowed_keys:
+                continue
+            if re.search(rf"(?<!\w){re.escape(t_s)}(?!\w)", text_blob, re.I) and t_s.lower() not in seen_out:
+                seen_out.add(t_s.lower())
+                outside.append(t_s)
 
     return sorted(outside, key=str.lower)
 
@@ -4515,6 +5804,8 @@ def build_canonical_resume(
 ) -> Dict[str, Any]:
     """Build the single canonical resume data structure consumed by Editor and PDF."""
     p = copy.deepcopy(profile or {})
+    if p.get("link_records"):
+        p = sync_profile_links_from_records(p)
     j = copy.deepcopy(job or {})
 
     if not jd_analysis:
@@ -4528,29 +5819,57 @@ def build_canonical_resume(
         except Exception:
             fit_assessment = None
 
-    # 1. Preserve complete canonical project inventory independently and select JD-relevant subset
-    raw_projects = p.get("projects", [])
+    # 1. Preserve complete non-confidential project inventory independently and select JD-relevant subset
+    raw_projects = filter_non_confidential_projects(p.get("projects", []), p)
     selection_res = evaluate_and_select_projects(
         raw_projects,
         jd_analysis,
         profile_skills=p.get("skills", []),
         max_projects=4,
+        profile=p,
     )
     selected_projects = selection_res["selected"]
 
-    # 2. Evidence-based, JD-aware project description synthesis
+    # 2. Evidence-based, JD-aware project description synthesis (PHP JDs elevate Expense Tracker & cap non-PHP at 1-2)
+    php_focused = is_php_focused_jd(jd_analysis, job=j)
     compressed_projects = []
     for idx, sp in enumerate(selected_projects):
-        is_prim = (idx == 0)
-        c_proj = optimize_project_descriptions(sp, jd_analysis, is_primary=is_prim, max_bullets=3)
+        proj_sk_low = {s.lower() for s in _extract_project_skills(sp)}
+        has_php_stack = bool(proj_sk_low & {"php", "laravel", "codeigniter", "symfony"})
+        if php_focused:
+            is_prim = has_php_stack and (idx == 0)
+            p_max = 4 if is_prim else 2
+        else:
+            is_prim = (idx == 0)
+            p_max = 3 if is_prim else 2
+        c_proj = optimize_project_descriptions(
+            sp, jd_analysis, is_primary=is_prim, max_bullets=p_max, job=j
+        )
         compressed_projects.append(c_proj)
 
     # 3. Standardized Experience (preserve employer/designation/metadata, reverse-chrono, JD-aware bullets)
     prof_exps = [e for e in (p.get("experience") or []) if isinstance(e, dict)]
     clean_exps = normalize_experience_entries(prof_exps, max_bullets=None, sort_reverse_chrono=True)
+    conf_terms = extract_confidential_terms(p)
+    has_deploy_evidence = any(
+        re.search(r"\b(?:deploy(?:ment|ments|ing)?|ci\s*[/\-]?\s*cd)\b", str(b), re.I)
+        for ex in clean_exps
+        for b in (ex.get("bullets") or [])
+    ) or bool(re.search(r"\b(?:deploy(?:ment|ments|ing)?|ci\s*[/\-]?\s*cd)\b", str(p.get("resume_text") or ""), re.I))
+    eg = _eg()
     for exp_idx, exp in enumerate(clean_exps):
-        b_cap = 5 if exp_idx == 0 else 3
-        exp["bullets"] = optimize_experience_bullets(exp, jd_analysis, max_bullets=b_cap)
+        if conf_terms:
+            exp["bullets"] = [b for b in (exp.get("bullets") or []) if not check_confidential_mentions(b, p)]
+        has_struct = bool(eg.get_structured_responsibilities(exp, p))
+        b_cap = 7 if (exp_idx == 0 and has_struct) else (5 if exp_idx == 0 else 3)
+        exp["bullets"] = optimize_experience_bullets(
+            exp,
+            jd_analysis,
+            max_bullets=b_cap,
+            allow_deployment_bullet=(has_deploy_evidence if exp_idx == 0 else False),
+            profile=p,
+            job=j,
+        )
 
     # 3b. Standardized Education (normalized, reverse-chronological, complete inventory preserved)
     raw_edus = [e for e in (p.get("education") or []) if isinstance(e, dict)]
@@ -4566,23 +5885,34 @@ def build_canonical_resume(
     )
     formatted_cat_skills = skills_res["categorized_skills"]
 
-    # 5. Role Title & Summary
-    role_title = jd_analysis.get("title", p.get("base_role", "Software Engineer"))
-    summary = p.get("summary", "")
-    if not summary:
-        matched_str = ", ".join(jd_analysis.get("mandatory_skills", [])[:4])
-        summary = (
-            f"{role_title} with proven engineering experience building responsive, maintainable applications. "
-            f"Demonstrated hands-on proficiency with {matched_str or 'modern web technologies'} "
-            f"and full-lifecycle software delivery."
+    # 5. Role Title & Summary (fixed template grounded in JD ∩ non-learning allowlist; never JD-only, learning, or unrated)
+    role_title = build_header_role_title(
+        p, job=j, jd_analysis=jd_analysis, skill_inventory=skills_res["inventory"]
+    )
+    raw_summary = p.get("summary", "")
+    if raw_summary:
+        summary, _ = sanitize_summary_against_profile(
+            raw_summary, p, skills_res["inventory"], jd_analysis=jd_analysis, role_title=role_title
         )
+    else:
+        summary = _build_grounded_fallback_summary(role_title, skills_res["inventory"], jd_analysis=jd_analysis)
 
     contact_info = normalize_contact_info(p)
-    for c_proj in compressed_projects:
+    for idx_cp, c_proj in enumerate(compressed_projects):
         c_proj.update(sanitize_project_links(c_proj, contact_links=contact_info))
+        compressed_projects[idx_cp] = sanitize_project_deployment_claims(
+            c_proj,
+            live_verified=bool(c_proj.get("_live_verified")),
+        )
     for inv_proj in (selection_res.get("inventory") or []):
         if isinstance(inv_proj, dict):
             inv_proj.update(sanitize_project_links(inv_proj, contact_links=contact_info))
+
+    from core.claims_validator import build_skill_allowlist, compute_gap_skills
+
+    allowlist = build_skill_allowlist(p)
+    gap_skills = compute_gap_skills(jd_analysis, allowlist, job=j)
+    merged_missing = list(gap_skills or skills_res["jd_only_missing"])
 
     canonical = {
         "name": str(p.get("name") or "").strip(),
@@ -4594,7 +5924,7 @@ def build_canonical_resume(
         "skill_selection_report": {
             "selected": skills_res["selected"],
             "excluded": skills_res["excluded"],
-            "jd_only_missing": skills_res["jd_only_missing"],
+            "jd_only_missing": merged_missing,
         },
         "experience": clean_exps,
         "projects": compressed_projects,
@@ -4606,7 +5936,8 @@ def build_canonical_resume(
         },
         "education": clean_edus,
         "education_inventory": copy.deepcopy(clean_edus),
-        "missing_skills": skills_res["jd_only_missing"],
+        "missing_skills": merged_missing,
+        "gap_skills": gap_skills,
         "tailoring_guidance": copy.deepcopy((fit_assessment or {}).get("tailoring_guidance") or {}),
     }
     canonical["ats_score"] = compute_tailored_ats_score(canonical, jd_analysis=jd_analysis, fit_assessment=fit_assessment)
@@ -4715,6 +6046,9 @@ def lock_canonical_identity(
                 else:
                     prj.update(sanitize_project_links(prj, contact_links=auth_contact))
 
+        canonical["projects"] = filter_non_confidential_projects(canonical.get("projects"), p)
+        if isinstance(tdata.get("tailored_projects"), list):
+            tdata["tailored_projects"] = filter_non_confidential_projects(tdata.get("tailored_projects"), p)
         _lock_project_list(canonical.get("projects"))
         _lock_project_list(tdata.get("tailored_projects"))
         if isinstance(tdata.get("contact"), dict):

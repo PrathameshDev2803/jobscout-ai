@@ -1,0 +1,503 @@
+{
+  "schema_version": "1.0",
+  "skills": [
+    {
+      "skill": "PHP",
+      "level": "professional",
+      "aliases": ["php", "php 8", "php8"],
+      "category": "Backend"
+    },
+    {
+      "skill": "MySQL",
+      "level": "professional",
+      "aliases": ["mysql"],
+      "category": "Database"
+    },
+    {
+      "skill": "JavaScript",
+      "level": "professional",
+      "aliases": ["javascript", "js", "ecmascript", "es6", "es6+"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "HTML",
+      "level": "professional",
+      "aliases": ["html", "html5"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "CSS",
+      "level": "professional",
+      "aliases": ["css", "css3"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "phpMyAdmin",
+      "level": "professional",
+      "aliases": ["phpmyadmin"],
+      "category": "Database"
+    },
+    {
+      "skill": "PHPMailer",
+      "level": "professional",
+      "aliases": ["phpmailer"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "Tailwind CSS",
+      "level": "advanced",
+      "aliases": ["tailwind", "tailwind css", "tailwindcss"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "Bootstrap",
+      "level": "advanced",
+      "aliases": ["bootstrap"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "XAMPP",
+      "level": "advanced",
+      "aliases": ["xampp"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "React",
+      "level": "intermediate",
+      "aliases": ["react", "react.js", "reactjs"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "Node.js",
+      "level": "intermediate",
+      "aliases": ["node", "node.js", "nodejs"],
+      "category": "Backend"
+    },
+    {
+      "skill": "Git",
+      "level": "intermediate",
+      "aliases": ["git"],
+      "category": "Tools & Workflow"
+    },
+    {
+      "skill": "React Router",
+      "level": "intermediate",
+      "aliases": ["react router", "react-router", "react router dom"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "Laravel",
+      "level": "learning",
+      "aliases": ["laravel"],
+      "category": "Backend"
+    },
+    {
+      "skill": "Express.js",
+      "level": "learning",
+      "aliases": ["express", "express.js", "expressjs"],
+      "category": "Backend"
+    },
+    {
+      "skill": "MongoDB",
+      "level": "learning",
+      "aliases": ["mongo", "mongodb"],
+      "category": "Database"
+    },
+    {
+      "skill": "REST APIs",
+      "level": "unrated",
+      "aliases": ["rest", "rest api", "rest apis", "restful", "restful api", "restful apis", "web api"],
+      "category": "Backend"
+    },
+    {
+      "skill": "SQL",
+      "level": "unrated",
+      "aliases": ["sql"],
+      "category": "Database"
+    },
+    {
+      "skill": "GitHub",
+      "level": "unrated",
+      "aliases": ["github"],
+      "category": "Tools & Workflow"
+    },
+    {
+      "skill": "GitHub Actions",
+      "level": "unrated",
+      "aliases": ["github actions"],
+      "category": "Tools & Workflow"
+    },
+    {
+      "skill": "Composer",
+      "level": "unrated",
+      "aliases": ["composer"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "PhpOffice",
+      "level": "unrated",
+      "aliases": ["phpoffice"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "Tiptap",
+      "level": "unrated",
+      "aliases": ["tiptap"],
+      "category": "Frontend"
+    },
+    {
+      "skill": "Mongoose",
+      "level": "unrated",
+      "aliases": ["mongoose"],
+      "category": "Database"
+    },
+    {
+      "skill": "Python",
+      "level": "unrated",
+      "aliases": ["python", "python 3.10+", "py"],
+      "category": "Backend"
+    },
+    {
+      "skill": "Streamlit",
+      "level": "unrated",
+      "aliases": ["streamlit"],
+      "category": "Data & AI"
+    },
+    {
+      "skill": "SQLite",
+      "level": "unrated",
+      "aliases": ["sqlite", "sqlite3"],
+      "category": "Database"
+    },
+    {
+      "skill": "Gemini API",
+      "level": "unrated",
+      "aliases": ["gemini", "gemini api", "google gemini", "google gemini api"],
+      "category": "Data & AI"
+    },
+    {
+      "skill": "fpdf2",
+      "level": "unrated",
+      "aliases": ["fpdf", "fpdf2"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "PyMuPDF",
+      "level": "unrated",
+      "aliases": ["pymupdf", "fitz"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "scikit-learn",
+      "level": "unrated",
+      "aliases": ["scikit-learn", "scikitlearn", "sklearn"],
+      "category": "Data & AI"
+    },
+    {
+      "skill": "pandas",
+      "level": "unrated",
+      "aliases": ["pandas"],
+      "category": "Data & AI"
+    },
+    {
+      "skill": "Playwright",
+      "level": "unrated",
+      "aliases": ["playwright"],
+      "category": "Tools & Libraries"
+    },
+    {
+      "skill": "JSON",
+      "level": "unrated",
+      "aliases": ["json"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "CRUD",
+      "level": "unrated",
+      "aliases": ["crud"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "MVC",
+      "level": "unrated",
+      "aliases": ["mvc"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "OOP",
+      "level": "unrated",
+      "aliases": ["oop", "object-oriented programming"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "Responsive Design",
+      "level": "unrated",
+      "aliases": ["responsive design", "responsive ui", "responsive interfaces"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "WCAG 2.2 AA",
+      "level": "unrated",
+      "aliases": ["wcag", "wcag 2.2 aa", "wcag 2.1 aa", "accessibility"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "SEO",
+      "level": "unrated",
+      "aliases": ["seo"],
+      "category": "Web & Concepts"
+    },
+    {
+      "skill": "localStorage",
+      "level": "unrated",
+      "aliases": ["localstorage"],
+      "category": "Web & Concepts"
+    }
+  ],
+  "confidential_clients": [
+    "Motionis.health"
+  ],
+  "experience": [
+    {
+      "company": "Traction Shastra",
+      "role": "Web Developer (Intern -> Full-Time)",
+      "employment_type": "Internship -> Full-Time",
+      "start_date": "Nov 2025",
+      "end_date": "Present",
+      "work_mode": "Fully Remote",
+      "transitions": [
+        {
+          "employment_type": "Internship",
+          "start_date": "Nov 2025",
+          "end_date": "Jan 2026"
+        },
+        {
+          "employment_type": "Full-time",
+          "start_date": "Feb 2026",
+          "end_date": "Present"
+        }
+      ],
+      "responsibilities": [
+        {
+          "id": "end_to_end_features",
+          "text": "Builds end-to-end features from requirement to delivery.",
+          "bullet": "Built end-to-end web features from requirement understanding through implementation, self-testing, senior review, and delivery.",
+          "tags": ["full_stack", "end_to_end", "delivery"],
+          "relevance_keywords": [
+            "end-to-end", "end to end", "full stack", "full-stack", "feature",
+            "features", "requirement", "requirements", "delivery", "sdlc",
+            "web developer", "php", "javascript", "mysql", "html", "css"
+          ]
+        },
+        {
+          "id": "php_backend_api_crud",
+          "text": "Implements PHP backend logic, third-party API integrations, database operations, and CRUD workflows.",
+          "bullet": "Implemented PHP backend logic, third-party API integrations, database operations, and CRUD workflows.",
+          "tags": ["backend", "php", "api", "crud", "database"],
+          "relevance_keywords": [
+            "php", "backend", "back-end", "server-side", "api", "apis",
+            "rest", "restful", "integration", "integrations", "third-party",
+            "webhook", "webhooks", "crud", "database", "mysql"
+          ]
+        },
+        {
+          "id": "mysql_schema_queries",
+          "text": "Designs and works with MySQL schemas, table relationships, and queries.",
+          "bullet": "Designed MySQL schemas, table relationships, and database queries for application workflows.",
+          "tags": ["database", "mysql", "schema", "backend"],
+          "relevance_keywords": [
+            "mysql", "sql", "database", "databases", "schema", "schemas",
+            "table", "tables", "relationship", "relationships", "query",
+            "queries", "data handling", "phpmyadmin", "crud"
+          ]
+        },
+        {
+          "id": "responsive_frontend",
+          "text": "Builds responsive frontend interfaces for desktop, tablet, and mobile viewports.",
+          "bullet": "Built responsive frontend interfaces for desktop, tablet, and mobile viewports using JavaScript, HTML, and CSS.",
+          "tags": ["frontend", "responsive", "ui"],
+          "relevance_keywords": [
+            "frontend", "front-end", "ui", "ux", "responsive", "mobile",
+            "tablet", "desktop", "viewport", "javascript", "html", "css",
+            "bootstrap", "tailwind", "tailwind css", "react", "interface"
+          ]
+        },
+        {
+          "id": "testing_debugging_resolution",
+          "text": "Performs manual testing, browser/device testing, debugging, and production issue resolution.",
+          "bullet": "Performed manual testing, browser and device compatibility testing, debugging, and production issue resolution.",
+          "tags": ["testing", "debugging", "quality", "maintenance"],
+          "relevance_keywords": [
+            "test", "testing", "manual testing", "qa", "browser", "cross-browser",
+            "device", "debug", "debugging", "troubleshoot", "troubleshooting",
+            "bug", "bugs", "issue", "issues", "production", "quality"
+          ]
+        },
+        {
+          "id": "production_maintenance",
+          "text": "Maintains existing production applications and ships ongoing changes.",
+          "bullet": "Maintained existing production applications and shipped ongoing updates and fixes.",
+          "tags": ["maintenance", "production", "backend", "frontend"],
+          "relevance_keywords": [
+            "maintain", "maintaining", "maintenance", "production", "legacy",
+            "ongoing", "updates", "changes", "fixes", "support", "websites",
+            "web applications", "php", "mysql"
+          ]
+        },
+        {
+          "id": "git_senior_review",
+          "text": "Works with Git in a company workflow with senior review after implementation.",
+          "bullet": "Worked within a senior code-review process using Git.",
+          "tags": ["git", "workflow", "code_review"],
+          "relevance_keywords": [
+            "git", "github", "version control", "code review", "review",
+            "commit", "commits", "repository", "collaboration", "workflow"
+          ]
+        },
+        {
+          "id": "deployment_support",
+          "text": "Occasionally handles deployments while the senior team owns CI/CD.",
+          "bullet": "Supported application deployments alongside senior team workflows",
+          "tags": ["deployment", "release", "workflow"],
+          "relevance_keywords": [
+            "deploy", "deployed", "deployment", "deployments", "release",
+            "releases", "ci/cd", "cicd", "continuous integration",
+            "continuous deployment", "devops", "hosting", "production"
+          ]
+        },
+        {
+          "id": "remote_team_collaboration",
+          "text": "Works in a small remote team of about 5-6.",
+          "bullet": "Collaborated within a small remote team of 5-6 developers.",
+          "tags": ["team", "remote", "collaboration"],
+          "relevance_keywords": [
+            "remote", "distributed", "team", "teamwork", "collaborate",
+            "collaboration", "communication", "agile", "scrum"
+          ]
+        }
+      ]
+    }
+  ],
+  "contact": {
+    "name": "Prathamesh Jadhav",
+    "email": "prathameshjadhav2803@gmail.com",
+    "phone": "9326671284",
+    "location": {
+      "city": "Mumbai",
+      "state": "Maharashtra",
+      "country": "India"
+    },
+    "linkedin": "https://www.linkedin.com/in/prathamesh-jadhav-003b00449",
+    "github": "https://github.com/PrathameshDev2803",
+    "portfolio": "https://prathameshjadhav.com"
+  },
+  "link_records": [
+    {
+      "id": "7feb5e4bc89c74de",
+      "original_url": "https://www.linkedin.com/in/prathamesh-jadhav-003b00449",
+      "normalized_url": "linkedin.com/in/prathamesh-jadhav-003b00449",
+      "display_text": "LinkedIn",
+      "link_type": "SOCIAL",
+      "project_association": "Profile",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "0b61f1cdea6f3617",
+      "original_url": "https://github.com/PrathameshDev2803",
+      "normalized_url": "github.com/prathameshdev2803",
+      "display_text": "GitHub",
+      "link_type": "SOCIAL",
+      "project_association": "Profile",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "cb402259417a8bcd",
+      "original_url": "https://prathameshjadhav.com",
+      "normalized_url": "prathameshjadhav.com",
+      "display_text": "Portfolio",
+      "link_type": "PORTFOLIO",
+      "project_association": "Profile",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "af6f38f9d8d8978d",
+      "original_url": "https://github.com/PrathameshDev2803/jobscout-ai",
+      "normalized_url": "github.com/prathameshdev2803/jobscout-ai",
+      "display_text": "Repository for JobScout-AI",
+      "link_type": "REPO",
+      "project_association": "JobScout-AI",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "929496a8ed64bac1",
+      "original_url": "https://jobscout-dev.streamlit.app",
+      "normalized_url": "jobscout-dev.streamlit.app",
+      "display_text": "Live URL for JobScout-AI",
+      "link_type": "LIVE",
+      "project_association": "JobScout-AI",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "19a7cb15670c9f18",
+      "original_url": "https://github.com/PrathameshDev2803/notestack",
+      "normalized_url": "github.com/prathameshdev2803/notestack",
+      "display_text": "Repository for NoteStack",
+      "link_type": "REPO",
+      "project_association": "NoteStack",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "db49451549abe67a",
+      "original_url": "https://notestack.prathameshjadhav.com",
+      "normalized_url": "notestack.prathameshjadhav.com",
+      "display_text": "Live URL for NoteStack",
+      "link_type": "LIVE",
+      "project_association": "NoteStack",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "872d4f51cc4cbfb7",
+      "original_url": "https://github.com/PrathameshDev2803/Expense-Tracker",
+      "normalized_url": "github.com/prathameshdev2803/expense-tracker",
+      "display_text": "Repository for Expense Tracker",
+      "link_type": "REPO",
+      "project_association": "Expense Tracker",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    },
+    {
+      "id": "d4fde7a1ff824cbf",
+      "original_url": "https://myexp.prathameshjadhav.com",
+      "normalized_url": "myexp.prathameshjadhav.com",
+      "display_text": "Live URL for Expense Tracker",
+      "link_type": "LIVE",
+      "project_association": "Expense Tracker",
+      "review_status": "confirmed",
+      "user_confirmed": true,
+      "keep": true
+    }
+  ],
+  "application_details": {
+    "notice_period": "",
+    "earliest_joining_date": "",
+    "current_salary": "",
+    "expected_salary": "",
+    "preferred_work_mode": "",
+    "preferred_work_mode_reason": ""
+  }
+}

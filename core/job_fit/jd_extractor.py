@@ -42,6 +42,11 @@ _INLINE_PREF_RE = re.compile(
     r"a\s+plus|is\s+a\s+plus|advantageous|ideally)\b",
     re.I,
 )
+_INLINE_SECONDARY_RE = re.compile(
+    r"\b(?:familiar(?:ity)?\s+with|exposure\s+to|basic\s+(?:knowledge|understanding)\s+of|"
+    r"working\s+knowledge\s+of|secondary|helpful)\b",
+    re.I,
+)
 _INLINE_MAND_RE = re.compile(
     r"\b(?:mandatory|required|must\s+(?:have|hold|possess|be)|minimum\s+of|at\s+least|essential|non[- ]negotiable)\b",
     re.I,
@@ -128,8 +133,8 @@ def _infer_seniority(title: str, lines: List[str]) -> Tuple[str, str]:
 
     # Check body text only for explicit seniority labels
     body_blob = " ".join(lines[:25]).lower()
-    if re.search(r"\b(?:fresher|entry[- ]level|0[- ]1\s*(?:years?|yrs?))\b", body_blob):
-        return "entry_junior", "JD specifies entry-level / fresher"
+    if re.search(r"\b(?:fresher|entry[- ]level|junior\s+(?:developer|engineer|role|position)|0\s*[-–to]+\s*[12]\s*(?:years?|yrs?))\b", body_blob):
+        return "entry_junior", "JD specifies entry-level / junior / 0-2 years"
     if re.search(r"\b(?:senior[- ]level|5\+\s*(?:years?|yrs?))\b", body_blob):
         return "senior", "JD specifies 5+ years / senior level"
     return "unspecified", ""
@@ -201,6 +206,21 @@ def _extract_experience_requirement(
             lo = float(m.group(1))
             if 0 <= lo <= 25:
                 candidates.append((lo, None, is_mand, ln))
+
+        # Approximate / standalone experience cues: "~2 years", "around 2 years", "experience: 2 years"
+        for m in re.finditer(r"(?:~|approx\.?|approximately|around|about|roughly)\s*(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b", low):
+            lo = float(m.group(1))
+            if 0 <= lo <= 25:
+                candidates.append((lo, None, is_mand or sec == "metadata", ln))
+        for m in re.finditer(r"\bexperience\b[^\n\d]{0,20}(?:~|around|about|approx\.?)?\s*(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b", low):
+            lo = float(m.group(1))
+            if 0 <= lo <= 25:
+                candidates.append((lo, None, is_mand or sec == "metadata", ln))
+        if sec in ("metadata", "requirements"):
+            for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", low):
+                lo = float(m.group(1))
+                if 0 <= lo <= 25:
+                    candidates.append((lo, None, is_mand or sec == "metadata", ln))
 
         # Plain: "3 years of experience"
         for m in re.finditer(r"\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[a-z]+\s+){0,4}experience\b", low):
@@ -638,6 +658,8 @@ def extract_structured_jd(
         low = ln.lower()
         if _INLINE_PREF_RE.search(low) or sec == "preferred":
             line_tier = "preferred"
+        elif _INLINE_SECONDARY_RE.search(low) and sec not in ("requirements", "education", "eligibility") and not _INLINE_MAND_RE.search(low):
+            line_tier = "preferred"
         elif sec in ("requirements", "education", "eligibility") or _INLINE_MAND_RE.search(low):
             line_tier = "mandatory"
         else:
@@ -712,6 +734,10 @@ def extract_structured_jd(
 
     # 4. Seniority, Experience, Education, Certifications, Location & Eligibility
     seniority_level, seniority_evidence = _infer_seniority(clean_title, lines)
+    if seniority_level == "unspecified" and experience_raw:
+        exp_r_low = str(experience_raw).lower()
+        if re.search(r"\b(?:0\s*[-–to]+\s*[12]\s*(?:years?|yrs?)|fresher|entry[- ]level)\b", exp_r_low):
+            seniority_level, seniority_evidence = "entry_junior", f"Experience metadata indicates junior/entry ('{experience_raw}')"
     exp_req = _extract_experience_requirement(lines_with_sec, experience_raw, seniority_level)
     edu_reqs, cert_reqs = _extract_education_and_certs(lines_with_sec)
     loc_info, eligibility_restrictions = _extract_location_and_eligibility(location, lines)

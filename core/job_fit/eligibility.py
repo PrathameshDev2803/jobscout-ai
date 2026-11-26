@@ -379,11 +379,11 @@ def evaluate_hard_eligibility(
             checks.append({
                 "condition": cond_lbl,
                 "category": "experience",
-                "status": "Not satisfied",
+                "status": "Informational",
                 "source_text": exp_req.get("source_text", ""),
                 "explanation": (
-                    f"Mandatory experience gap ({severity}): role requires {min_yrs:g}+ years, "
-                    f"whereas verified professional experience is ~{eff_yrs:.1f} years (gap: {gap:g} yrs)."
+                    f"Experience gap ({severity}, informational — not a knockout): role asks {min_yrs:g}+ years, "
+                    f"whereas profile duration is ~{eff_yrs:.1f} years (gap: {gap:g} yrs)."
                 ),
             })
 

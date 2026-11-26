@@ -273,7 +273,7 @@ def jd_primary_family(tiers):
 
 
 # ---------- unified pipeline: evidence-based 5-dimensional job-fit ----------
-def compute_match(profile, job, *, use_ai=False, ai_caller=None, weights=None, reference_date=None):
+def compute_match(profile, job, *, use_ai=False, ai_caller=None, weights=None, reference_date=None, knockout_score_cap=None):
     """Evaluate candidate-job fit via the unified 5-dimensional evidence engine."""
     from core.job_fit.engine import evaluate_job_fit
     return evaluate_job_fit(
@@ -283,5 +283,6 @@ def compute_match(profile, job, *, use_ai=False, ai_caller=None, weights=None, r
         ai_caller=ai_caller,
         weights=weights,
         reference_date=reference_date,
+        knockout_score_cap=knockout_score_cap,
     )
 

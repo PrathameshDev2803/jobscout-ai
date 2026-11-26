@@ -21,8 +21,11 @@ import pymupdf
 from core.config import RESUME_TEMPLATES
 from core.url_utils import (
     format_contact_link_label,
+    format_plain_text_url,
     normalize_contact_info,
+    normalize_url,
     sanitize_project_links,
+    verify_project_links_http,
 )
 
 PT_TO_MM = 25.4 / 72.0
@@ -391,20 +394,8 @@ def _pack_contact_rows(
                 "line_h": line_h,
             }]
 
-    # Shorten link labels progressively if link row exceeds printable_w at font_meta
+    # Keep full plain-text URLs in header rows; multi-row packing wraps long rows cleanly without hiding URLs
     cur_link_segs = list(link_segs)
-    if cur_link_segs:
-        lw, _, _ = _row_width(cur_link_segs, font_meta)
-        if lw > printable_w - 2.0:
-            shortened = dict(link_labels)
-            for slot in ("linkedin", "portfolio", "github"):
-                if slot in shortened:
-                    slot_url = next((u for s, u in link_slots if s == slot), "")
-                    shortened[slot] = format_contact_link_label(slot, slot_url, max_len=0)
-                    cur_link_segs = [(sanitize_pdf_text(shortened[s]), u) for s, u in link_slots]
-                    lw, _, _ = _row_width(cur_link_segs, font_meta)
-                    if lw <= printable_w - 2.0:
-                        break
 
     rows_out: List[Dict[str, Any]] = []
     for group in (primary_segs, cur_link_segs):
@@ -679,33 +670,61 @@ def _build_render_plan(
             p_title_s = sanitize_pdf_text(raw_name.upper())
             prj_links = sanitize_project_links(prj, contact_links=contact_norm)
             repo_link = prj_links["repo_url"]
-            live_link = prj_links["live_url"]
+            live_link = "" if prj.get("_omit_live_link") else prj_links["live_url"]
             vis_links: List[Tuple[str, str]] = []
             if repo_link:
-                vis_links.append(("GitHub", repo_link))
+                rp_plain = sanitize_pdf_text(format_plain_text_url(repo_link))
+                if rp_plain:
+                    vis_links.append((f"GitHub: {rp_plain}", repo_link))
             if live_link:
-                vis_links.append(("Live Demo", live_link))
+                lp_plain = sanitize_pdf_text(format_plain_text_url(live_link))
+                if lp_plain:
+                    vis_links.append((f"Live: {lp_plain}", live_link))
 
             pdf.set_font("Helvetica", "B", cfg["font_size_entry_title"])
             title_w = pdf.get_string_width(p_title_s) + (2.0 * pdf.c_margin) + 0.4
-            pdf.set_font("Helvetica", "U", fs_link)
-            link_items: List[Tuple[str, str, float]] = [
-                (" " + lbl, url, pdf.get_string_width(" " + lbl) + (2.0 * pdf.c_margin) + 0.2)
-                for lbl, url in vis_links
-            ]
-            links_w = sum(w for _, _, w in link_items)
 
+            # Pack full plain-text project link segments into 1+ single-column rows without clipping
+            link_rows: List[Dict[str, Any]] = []
+            if vis_links:
+                expanded_segs: List[Tuple[str, str]] = []
+                for lbl, url in vis_links:
+                    expanded_segs.extend(_split_long_segment_for_width(pdf, lbl, url, "U", fs_link, printable_w - 1.0))
+                pdf.set_font("Helvetica", "", fs_link)
+                sep_lnk = " | "
+                sep_lnk_w = pdf.get_string_width(sep_lnk) + 0.2
+
+                def _link_seg_w(txt_s: str) -> float:
+                    pdf.set_font("Helvetica", "U", fs_link)
+                    return pdf.get_string_width(txt_s) + (2.0 * pdf.c_margin) + 0.2
+
+                cur_lrow: List[Tuple[str, str, float]] = []
+                cur_w = 0.0
+                for slbl, suri in expanded_segs:
+                    sw = _link_seg_w(slbl)
+                    add_w = sw + (sep_lnk_w if cur_lrow else 0.0)
+                    if cur_lrow and (cur_w + add_w) > printable_w - 0.5:
+                        link_rows.append({"segs": cur_lrow, "sep": sep_lnk, "sep_w": sep_lnk_w})
+                        cur_lrow = [(slbl, suri, sw)]
+                        cur_w = sw
+                    else:
+                        cur_lrow.append((slbl, suri, sw))
+                        cur_w += add_w
+                if cur_lrow:
+                    link_rows.append({"segs": cur_lrow, "sep": sep_lnk, "sep_w": sep_lnk_w})
+
+            lh_link = max(3.75, round(fs_link * PT_TO_MM * 1.32, 2))
             stack_raw = str(prj.get("stack") or "").strip()
             stack_s = sanitize_pdf_text(stack_raw)
             pdf.set_font("Helvetica", "I", fs_stack)
             stack_w = (pdf.get_string_width(stack_s) + (2.0 * pdf.c_margin) + 0.4) if stack_s else 0.0
 
-            if title_w + links_w + (3.0 if stack_s else 0.0) + stack_w <= printable_w:
+            if title_w + (3.0 if stack_s else 0.0) + stack_w <= printable_w:
                 hdr_mode = "inline"
                 title_lines = [p_title_s]
                 stack_lines = [stack_s] if stack_s else []
                 hdr_h = lh_ptitle
-            elif title_w + links_w <= printable_w:
+            elif title_w <= printable_w:
                 hdr_mode = "two_line"
                 title_lines = [p_title_s]
                 stack_lines = _wrap_comma_tokens(pdf, stack_s, "I", fs_stack, printable_w, lh_stack) if stack_s else []
@@ -714,8 +733,9 @@ def _build_render_plan(
                 hdr_mode = "wrapped_title"
                 title_lines = _wrap_text_lines(pdf, p_title_s, "B", cfg["font_size_entry_title"], printable_w, lh_ptitle)
                 stack_lines = _wrap_comma_tokens(pdf, stack_s, "I", fs_stack, printable_w, lh_stack) if stack_s else []
-                links_row_h = lh_stack if link_items else 0.0
-                hdr_h = (len(title_lines) * lh_ptitle) + links_row_h + (len(stack_lines) * lh_stack)
+                hdr_h = (len(title_lines) * lh_ptitle) + (len(stack_lines) * lh_stack)
+
+            hdr_h += len(link_rows) * lh_link
 
             b_raw = [str(b).strip() for b in (prj.get("bullets") or []) if str(b).strip()]
             b_plans = [
@@ -735,7 +755,8 @@ def _build_render_plan(
                 "hdr_mode": hdr_mode,
                 "title_lines": title_lines,
                 "title_w": title_w,
-                "link_items": link_items,
+                "link_rows": link_rows,
+                "lh_link": lh_link,
                 "fs_link": fs_link,
                 "fs_stack": fs_stack,
                 "stack_lines": stack_lines,
@@ -1273,23 +1294,32 @@ def optimize_resume_layout(
                     deprioritized_items.append(f"Project omitted: {d.get('name', 'Project')}")
             plan, curr_h, excess = _evaluate(layout)
 
-        # 5b: Cap project bullets (3 -> 2) and experience bullets (>4 -> 4) ranked by JD evidence
+        # 5b: Cap secondary project bullets (<=2) first, then primary project (>3 -> 3) and experience (>5 -> 5)
         if excess > 0.0:
-            for prj in (res.get("projects") or []):
-                if isinstance(prj, dict) and len(prj.get("bullets") or []) > 2:
-                    kept, dropped = _rank_drop_lowest_bullets(prj["bullets"], 2, jd_skills_low)
+            for p_idx, prj in enumerate(res.get("projects") or []):
+                p_cap = 3 if p_idx == 0 else 2
+                if isinstance(prj, dict) and len(prj.get("bullets") or []) > p_cap:
+                    kept, dropped = _rank_drop_lowest_bullets(prj["bullets"], p_cap, jd_skills_low)
                     prj["bullets"] = kept
                     if dropped:
                         deprioritized_items.append(f"Trimmed {len(dropped)} secondary bullet(s) in {prj.get('name') or 'project'}")
+            plan, curr_h, excess = _evaluate(layout)
+            if excess > 0.0:
+                projs = res.get("projects") or []
+                if projs and isinstance(projs[0], dict) and len(projs[0].get("bullets") or []) > 2:
+                    kept, dropped = _rank_drop_lowest_bullets(projs[0]["bullets"], 2, jd_skills_low)
+                    projs[0]["bullets"] = kept
+                    if dropped:
+                        deprioritized_items.append(f"Trimmed {len(dropped)} secondary bullet(s) in {projs[0].get('name') or 'project'}")
             for exp in (res.get("experience") or []):
-                if isinstance(exp, dict) and len(exp.get("bullets") or []) > 4:
-                    kept, dropped = _rank_drop_lowest_bullets(exp["bullets"], 4, jd_skills_low)
+                if isinstance(exp, dict) and len(exp.get("bullets") or []) > 5:
+                    kept, dropped = _rank_drop_lowest_bullets(exp["bullets"], 5, jd_skills_low)
                     exp["bullets"] = kept
                     if dropped:
                         deprioritized_items.append(f"Trimmed {len(dropped)} secondary bullet(s) in {exp.get('company') or 'experience'}")
             plan, curr_h, excess = _evaluate(layout)
 
-        # 5c: Under extreme 1-page pressure, cap experience bullets (4 -> 3, never below 1)
+        # 5c: Under extreme 1-page pressure, cap experience bullets (5 -> 4 -> 3, never below 1)
         if excess > 0.0:
             for exp in (res.get("experience") or []):
                 if isinstance(exp, dict) and len(exp.get("bullets") or []) > 3:
@@ -1565,11 +1595,7 @@ def render_resume_pdf(
                 pdf.set_xy(cfg["margin_left"], row_y)
                 pdf.set_font("Helvetica", "B", cfg["font_size_entry_title"])
                 pdf.set_text_color(*c_head)
-                pdf.cell(pp["title_w"], pp["lh_ptitle"], pp["title_lines"][0], link=(pp["repo_url"] or 0), new_x="RIGHT", new_y="TOP")
-                pdf.set_font("Helvetica", "U", pp["fs_link"])
-                pdf.set_text_color(*c_accent)
-                for lbl, url, w in pp["link_items"]:
-                    pdf.cell(w, pp["lh_ptitle"], lbl, link=url, new_x="RIGHT", new_y="TOP")
+                pdf.cell(pp["title_w"], pp["lh_ptitle"], pp["title_lines"][0], new_x="RIGHT", new_y="TOP")
                 if pp["stack_lines"]:
                     pdf.set_font("Helvetica", "I", pp["fs_stack"])
                     pdf.set_text_color(*c_meta)
@@ -1577,38 +1603,27 @@ def render_resume_pdf(
                     pdf.cell(rem_w, pp["lh_ptitle"], pp["stack_lines"][0], new_x="LMARGIN", new_y="NEXT", align="R")
                 else:
                     pdf.set_xy(cfg["margin_left"], row_y + pp["lh_ptitle"])
-            elif pp["hdr_mode"] == "two_line":
-                row_y = pdf.get_y()
-                pdf.set_xy(cfg["margin_left"], row_y)
-                pdf.set_font("Helvetica", "B", cfg["font_size_entry_title"])
-                pdf.set_text_color(*c_head)
-                pdf.cell(pp["title_w"], pp["lh_ptitle"], pp["title_lines"][0], link=(pp["repo_url"] or 0), new_x="RIGHT", new_y="TOP")
-                pdf.set_font("Helvetica", "U", pp["fs_link"])
-                pdf.set_text_color(*c_accent)
-                for lbl, url, w in pp["link_items"]:
-                    pdf.cell(w, pp["lh_ptitle"], lbl, link=url, new_x="RIGHT", new_y="TOP")
-                pdf.set_xy(cfg["margin_left"], row_y + pp["lh_ptitle"])
-                if pp["stack_lines"]:
-                    pdf.set_font("Helvetica", "I", pp["fs_stack"])
-                    pdf.set_text_color(*c_meta)
-                    pdf.multi_cell(printable_w, pp["lh_stack"], "\n".join(pp["stack_lines"]), new_x="LMARGIN", new_y="NEXT")
             else:
                 pdf.set_font("Helvetica", "B", cfg["font_size_entry_title"])
                 pdf.set_text_color(*c_head)
                 pdf.multi_cell(printable_w, pp["lh_ptitle"], "\n".join(pp["title_lines"]), new_x="LMARGIN", new_y="NEXT")
-                if pp["link_items"]:
-                    row_y = pdf.get_y()
-                    pdf.set_xy(cfg["margin_left"], row_y)
-                    pdf.set_font("Helvetica", "U", pp["fs_link"])
-                    pdf.set_text_color(*c_accent)
-                    for lbl, url, w in pp["link_items"]:
-                        pdf.cell(w, pp["lh_stack"], lbl.lstrip(), link=url, new_x="RIGHT", new_y="TOP")
-                        pdf.cell(2.0, pp["lh_stack"], "", new_x="RIGHT", new_y="TOP")
-                    pdf.set_xy(cfg["margin_left"], row_y + pp["lh_stack"])
                 if pp["stack_lines"]:
                     pdf.set_font("Helvetica", "I", pp["fs_stack"])
                     pdf.set_text_color(*c_meta)
                     pdf.multi_cell(printable_w, pp["lh_stack"], "\n".join(pp["stack_lines"]), new_x="LMARGIN", new_y="NEXT")
+
+            for lrow in pp["link_rows"]:
+                row_y = pdf.get_y()
+                pdf.set_xy(cfg["margin_left"], row_y)
+                for seg_idx, (slbl, suri, sw) in enumerate(lrow["segs"]):
+                    if seg_idx > 0:
+                        pdf.set_font("Helvetica", "", pp["fs_link"])
+                        pdf.set_text_color(*c_meta)
+                        pdf.cell(lrow["sep_w"], pp["lh_link"], lrow["sep"], new_x="RIGHT", new_y="TOP")
+                    pdf.set_font("Helvetica", "U", pp["fs_link"])
+                    pdf.set_text_color(*c_accent)
+                    pdf.cell(sw, pp["lh_link"], slbl, link=suri, new_x="RIGHT", new_y="TOP")
+                pdf.set_xy(cfg["margin_left"], row_y + pp["lh_link"])
 
             for bp in pp["bullets"]:
                 _draw_bullet(bp, lh_body)
@@ -1703,6 +1718,8 @@ def validate_rendered_pdf(
             pw = float(page.rect.width)
             ph = float(page.rect.height)
             all_text_pages.append(page.get_text("text") or "")
+            if page.get_images():
+                errors.append(f"Embedded image found on page {p_idx + 1}; text-only ATS layout required")
 
             for lnk in page.get_links():
                 uri = lnk.get("uri")
@@ -1906,6 +1923,94 @@ def validate_rendered_pdf(
         doc.close()
 
 
+def verify_canonical_project_links(
+    canonical_resume: Dict[str, Any],
+    *,
+    verify_links: bool = False,
+    link_checker: Optional[Callable[..., Dict[str, Any]]] = None,
+    link_check_results: Optional[Dict[str, Any]] = None,
+    drop_dead_links: bool = True,
+    keep_dead_urls: Optional[Any] = None,
+    link_check_timeout: float = 5.0,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Verify project URLs via HEAD/GET, strip dead links by default, and gate live/deployed claims."""
+    res = copy.deepcopy(canonical_resume or {})
+    projs = res.get("projects") if isinstance(res.get("projects"), list) else []
+    contact = normalize_contact_info(res.get("contact") if isinstance(res.get("contact"), dict) else {})
+
+    should_check = bool(verify_links or link_checker is not None or link_check_results is not None)
+    if not should_check or not projs:
+        return res, {
+            "checked": False,
+            "results_by_url": {},
+            "dead_links": [],
+            "alive_urls": set(),
+            "dead_urls": set(),
+            "dropped_urls": [],
+        }
+
+    report = link_check_results or verify_project_links_http(
+        projs,
+        timeout=link_check_timeout,
+        checker=link_checker,
+        contact_links=contact,
+    )
+    results_by_url = report.get("results_by_url") or {}
+    alive_norms = {normalize_url(u) for u in (report.get("alive_urls") or set()) if u}
+    dead_norms = {normalize_url(u) for u in (report.get("dead_urls") or set()) if u}
+    keep_norms = {normalize_url(u) for u in (keep_dead_urls or []) if u}
+    dropped_urls: List[str] = []
+
+    from core.resume_optimizer import sanitize_project_deployment_claims
+
+    updated_projs: List[Dict[str, Any]] = []
+    for prj in projs:
+        if not isinstance(prj, dict):
+            continue
+        cp = copy.deepcopy(prj)
+        plinks = sanitize_project_links(cp, contact_links=contact)
+        repo_u = plinks.get("repo_url") or ""
+        live_u = plinks.get("live_url") or ""
+
+        if repo_u:
+            nr = normalize_url(repo_u)
+            if nr in dead_norms and drop_dead_links and nr not in keep_norms:
+                dropped_urls.append(repo_u)
+                cp["repo_url"] = ""
+
+        live_is_alive = False
+        if live_u:
+            nl_u = normalize_url(live_u)
+            if nl_u in alive_norms:
+                live_is_alive = True
+            elif nl_u in dead_norms:
+                if drop_dead_links and nl_u not in keep_norms:
+                    dropped_urls.append(live_u)
+                    cp["live_url"] = ""
+                    cp["demo_url"] = ""
+                    cp["extra_live_urls"] = []
+                else:
+                    # Explicitly kept for display URL only, never claim deployed/live
+                    cp["_omit_live_link"] = False
+            else:
+                cp["live_url"] = ""
+                cp["demo_url"] = ""
+
+        cp["_live_verified"] = live_is_alive
+        cp = sanitize_project_deployment_claims(cp, live_verified=live_is_alive)
+        updated_projs.append(cp)
+
+    res["projects"] = updated_projs
+    return res, {
+        "checked": True,
+        "results_by_url": results_by_url,
+        "dead_links": list(report.get("dead_links") or []),
+        "alive_urls": set(report.get("alive_urls") or set()),
+        "dead_urls": set(report.get("dead_urls") or set()),
+        "dropped_urls": dropped_urls,
+    }
+
+
 def generate_resume_pdf_with_report(
     canonical_resume: Dict[str, Any],
     *,
@@ -1914,10 +2019,25 @@ def generate_resume_pdf_with_report(
     jd_analysis: Optional[Dict[str, Any]] = None,
     constraints: LayoutConstraints = DEFAULT_CONSTRAINTS,
     strict_one_page: bool = False,
+    verify_links: bool = False,
+    link_checker: Optional[Callable[..., Dict[str, Any]]] = None,
+    link_check_results: Optional[Dict[str, Any]] = None,
+    drop_dead_links: bool = True,
+    keep_dead_urls: Optional[Any] = None,
+    link_check_timeout: float = 5.0,
 ) -> Dict[str, Any]:
-    """Run metric optimization, adaptive rendering, 1-pass rounding recovery, and PyMuPDF validation."""
-    opt_canonical, layout = optimize_resume_layout(
+    """Run link verification, metric optimization, adaptive rendering, 1-pass rounding recovery, and PyMuPDF validation."""
+    verified_canonical, link_report = verify_canonical_project_links(
         canonical_resume,
+        verify_links=verify_links,
+        link_checker=link_checker,
+        link_check_results=link_check_results,
+        drop_dead_links=drop_dead_links,
+        keep_dead_urls=keep_dead_urls,
+        link_check_timeout=link_check_timeout,
+    )
+    opt_canonical, layout = optimize_resume_layout(
+        verified_canonical,
         template=template,
         max_height_mm=max_height_mm,
         jd_analysis=jd_analysis,
@@ -1931,7 +2051,7 @@ def generate_resume_pdf_with_report(
         cur_budget = layout["optimization_report"]["available_height_mm"]
         tightened_budget = max(140.0, cur_budget - 4.0)
         opt_canonical, layout = optimize_resume_layout(
-            canonical_resume,
+            verified_canonical,
             template=template,
             max_height_mm=tightened_budget,
             jd_analysis=jd_analysis,
@@ -1946,6 +2066,7 @@ def generate_resume_pdf_with_report(
         "layout": layout,
         "optimization_report": layout.get("optimization_report", {}),
         "layout_warning": layout.get("layout_warning"),
+        "link_verification": link_report,
         "validation": validation,
         "constraints": asdict(constraints),
     }

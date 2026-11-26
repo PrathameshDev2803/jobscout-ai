@@ -11,7 +11,9 @@ from typing import Any, Dict, List, Optional
 BANNED_PHRASES = [
     "Position:",
     "Job Title:",
-    "Job Description",
+    "Job Description:",
+    "the job description",
+    "this job description",
     "as per the JD",
     "the JD",
     "requirements at",
@@ -147,8 +149,15 @@ def check_resume_leaks(
         if not entity:
             return
         cleaned = entity.strip()
-        # Skip generic placeholder names
-        if len(cleaned) < 2 or cleaned.lower() in ("target company", "company", "unknown", "role"):
+        # Skip generic placeholder names or the fixed candidate header role prefix
+        if len(cleaned) < 2 or cleaned.lower() in (
+            "target company",
+            "company",
+            "unknown",
+            "role",
+            "full stack developer",
+            "full-stack developer",
+        ):
             return
         pattern = r"(?:\b|^)" + re.escape(cleaned) + r"(?:\b|$)"
         m = re.search(pattern, resume_text, re.IGNORECASE)

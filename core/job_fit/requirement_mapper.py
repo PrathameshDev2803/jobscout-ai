@@ -151,6 +151,7 @@ def _map_skill_requirement(
             "candidate_evidence": [],
             "evidence_sources": [],
             "evidence_strength": "Missing",
+            "candidate_skill_level": "none",
             "match_classification": "missing",
             "skill_credit": 0.0,
             "evidence_credit": 0.0,
@@ -163,6 +164,7 @@ def _map_skill_requirement(
     entry = skill_inv[matched_key]
     ev_strength = entry.get("evidence_strength") or "Limited"
     prof_note = entry.get("proficiency_note") or ""
+    skill_level = entry.get("skill_level") or ("learning" if prof_note == "learning" else "unrated")
     sources = list(entry.get("sources") or [])
     cand_disp = entry.get("display_name") or disp
 
@@ -192,20 +194,28 @@ def _map_skill_requirement(
     if rel_type == "exact" and ev_strength == "Limited":
         match_cls = "mention_only"
         # Mentioned in skills/profile only without implementation proof
-        skill_credit = 0.55 if prof_note == "learning" else 0.72
+        skill_credit = 0.50 if skill_level == "learning" else 0.72
         ev_credit = _evidence_credit_from_strength("Limited")
         gap = (
-            f"'{disp}' is listed in the profile ({prof_note or 'skills section'}) without supporting work or project evidence."
+            f"'{disp}' is marked as learning/beginner in your profile without supporting work or project evidence."
+            if skill_level == "learning"
+            else f"'{disp}' is listed in the profile ({prof_note or 'skills section'}) without supporting work or project evidence."
         )
         explanation = gap
     elif rel_type == "exact":
         match_cls = "exact"
-        skill_credit = 1.0
-        ev_credit = _evidence_credit_from_strength(ev_strength)
-        gap = "" if ev_strength == "Strong" else (
-            f"'{disp}' is supported by {entry.get('primary_evidence', 'project')} work rather than professional employment."
-        )
-        explanation = f"'{disp}' is supported ({ev_strength}) via {sources[0]['source']}." if sources else f"'{disp}' matched."
+        if skill_level == "learning":
+            skill_credit = 0.75
+            ev_credit = min(0.55, _evidence_credit_from_strength(ev_strength))
+            gap = f"'{disp}' is demonstrated in project work, but declared as learning/beginner in skill_levels."
+            explanation = gap
+        else:
+            skill_credit = 1.0
+            ev_credit = _evidence_credit_from_strength(ev_strength)
+            gap = "" if ev_strength == "Strong" else (
+                f"'{disp}' is supported by {entry.get('primary_evidence', 'project')} work rather than professional employment."
+            )
+            explanation = f"'{disp}' is supported ({ev_strength}) via {sources[0]['source']}." if sources else f"'{disp}' matched."
     else:
         match_cls = rel_type  # "closely_related" or "transferable"
         # Credibility scaling when the related skill itself is only profile-listed
@@ -241,6 +251,7 @@ def _map_skill_requirement(
             for s in sources[:3]
         ],
         "evidence_strength": ev_strength,
+        "candidate_skill_level": skill_level,
         "match_classification": match_cls,
         "skill_credit": round(skill_credit, 3),
         "evidence_credit": round(ev_credit, 3),
@@ -274,6 +285,7 @@ def _map_responsibility_requirement(
             "candidate_evidence": [],
             "evidence_sources": [],
             "evidence_strength": "Missing",
+            "candidate_skill_level": "none",
             "match_classification": "missing",
             "credit": 0.0,
             "evidence_credit": 0.0,
@@ -370,6 +382,7 @@ def _map_responsibility_requirement(
             "candidate_evidence": [],
             "evidence_sources": [],
             "evidence_strength": "Missing",
+            "candidate_skill_level": "none",
             "match_classification": "missing",
             "credit": 0.0,
             "evidence_credit": 0.0,

@@ -17,6 +17,20 @@ from urllib.parse import urljoin, urlparse
 import requests
 from dotenv import load_dotenv
 
+from supabase_store import (
+    delete_supabase_generated_resume,
+    download_supabase_resume_bytes,
+    get_supabase_applications,
+    is_supabase_configured,
+    list_supabase_generated_resumes,
+    remove_supabase_application,
+    save_supabase_generated_resume,
+    set_supabase_application_status,
+    shortlist_supabase_job,
+    upsert_supabase_application,
+    upsert_supabase_jobs,
+)
+
 load_dotenv()
 DATA_DIR = os.path.abspath(os.getenv("JOBS_DATA_DIR") or os.path.dirname(__file__))
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -121,9 +135,25 @@ def days_since(date_iso, today_iso=None):
         return None
 
 
+def _use_supabase(user_id):
+    return bool(user_id and is_supabase_configured())
+
+
+def save_jobs_for_user(rows, db_path=DB, user_id=None):
+    """Persist fetched job rows to Supabase for `user_id`, else local SQLite."""
+    if _use_supabase(user_id):
+        return upsert_supabase_jobs(user_id, rows)
+    con = db() if db_path == DB else sqlite3.connect(db_path, timeout=30.0)
+    try:
+        return save(con, rows)
+    finally:
+        con.close()
+
+
 def upsert_application(company, title, url="", status="Applied",
                        applied_date=None, notes="", resume_id=None,
-                       source="manual", preserve_date=True, db_path=DB):
+                       source="manual", preserve_date=True, db_path=DB,
+                       user_id=None):
     """Create or update a tracker entry. Returns url_hash.
 
     Never auto-marks: call only from explicit user actions.
@@ -133,6 +163,12 @@ def upsert_application(company, title, url="", status="Applied",
         raise ValueError("Unknown status: %r" % (status,))
     if not (company or "").strip() or not (title or "").strip():
         raise ValueError("Company and title are required.")
+    if _use_supabase(user_id):
+        return upsert_supabase_application(
+            user_id, company, title, url=url, status=status,
+            applied_date=applied_date, notes=notes, resume_id=resume_id,
+            source=source, preserve_date=preserve_date,
+        )
     url = (url or "").strip()
     h = (hashlib.sha256(url.encode()).hexdigest()[:32] if url
          else _synthetic_hash(company, title, applied_date or _today_iso()))
@@ -168,8 +204,10 @@ def upsert_application(company, title, url="", status="Applied",
     return h
 
 
-def shortlist_job(company, title, url="", db_path=DB):
+def shortlist_job(company, title, url="", db_path=DB, user_id=None):
     """Flag a job as shortlisted without marking it applied."""
+    if _use_supabase(user_id):
+        return shortlist_supabase_job(user_id, company, title, url=url)
     url = (url or "").strip()
     h = (hashlib.sha256(url.encode()).hexdigest()[:32] if url
          else _synthetic_hash(company, title, "shortlist"))
@@ -195,10 +233,12 @@ def shortlist_job(company, title, url="", db_path=DB):
     return h
 
 
-def set_application_status(url_hash, status, db_path=DB):
+def set_application_status(url_hash, status, db_path=DB, user_id=None):
     """Status-only update; applied_date is never touched."""
     if status not in APP_STATUSES:
         raise ValueError("Unknown status: %r" % (status,))
+    if _use_supabase(user_id):
+        return set_supabase_application_status(user_id, url_hash, status)
     con = sqlite3.connect(db_path, timeout=30.0)
     try:
         _ensure_tracker_cols(con)
@@ -210,8 +250,10 @@ def set_application_status(url_hash, status, db_path=DB):
         con.close()
 
 
-def remove_application(url_hash, db_path=DB):
+def remove_application(url_hash, db_path=DB, user_id=None):
     """Untrack only: clears flags, keeps the job row and any linked resume."""
+    if _use_supabase(user_id):
+        return remove_supabase_application(user_id, url_hash)
     con = sqlite3.connect(db_path, timeout=30.0)
     try:
         _ensure_tracker_cols(con)
@@ -223,8 +265,10 @@ def remove_application(url_hash, db_path=DB):
         con.close()
 
 
-def get_applications(db_path=DB):
+def get_applications(db_path=DB, user_id=None):
     """Tracked rows (applied or shortlisted), newest activity first."""
+    if _use_supabase(user_id):
+        return get_supabase_applications(user_id)
     con = sqlite3.connect(db_path, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
@@ -252,7 +296,8 @@ def _unique_filename(company, title, resume_dir=RESUME_DIR):
 
 
 def save_generated_resume(pdf_bytes, job_title="", company="", match_score=None,
-                          application_url="", db_path=DB, resume_dir=RESUME_DIR):
+                          application_url="", db_path=DB, resume_dir=RESUME_DIR,
+                          user_id=None):
     """Persist a successfully generated PDF. Idempotent on content hash.
 
     Returns the row id (existing id when identical bytes were saved before).
@@ -260,6 +305,12 @@ def save_generated_resume(pdf_bytes, job_title="", company="", match_score=None,
     """
     if not pdf_bytes or not isinstance(pdf_bytes, (bytes, bytearray)):
         raise ValueError("Refusing to library an empty/failed PDF.")
+    if _use_supabase(user_id):
+        return save_supabase_generated_resume(
+            user_id, pdf_bytes, job_title=job_title, company=company,
+            match_score=match_score, application_url=application_url,
+            local_dir=resume_dir,
+        )
     pdf_hash = hashlib.sha256(bytes(pdf_bytes)).hexdigest()
     con = sqlite3.connect(db_path, timeout=30.0)
     try:
@@ -286,7 +337,9 @@ def save_generated_resume(pdf_bytes, job_title="", company="", match_score=None,
         con.close()
 
 
-def list_generated_resumes(db_path=DB):
+def list_generated_resumes(db_path=DB, user_id=None):
+    if _use_supabase(user_id):
+        return list_supabase_generated_resumes(user_id)
     con = sqlite3.connect(db_path, timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
@@ -300,8 +353,27 @@ def list_generated_resumes(db_path=DB):
         con.close()
 
 
-def delete_generated_resume(resume_id, db_path=DB):
+def get_generated_resume_bytes(entry, user_id=None):
+    """Read generated resume bytes from local cache or Supabase Storage."""
+    if not isinstance(entry, dict):
+        return None
+    fp = entry.get("file_path") or ""
+    if fp and os.path.exists(fp):
+        try:
+            with open(fp, "rb") as f:
+                return f.read()
+        except Exception:
+            pass
+    sp = entry.get("storage_path") or ""
+    if sp and _use_supabase(user_id):
+        return download_supabase_resume_bytes(sp)
+    return None
+
+
+def delete_generated_resume(resume_id, db_path=DB, user_id=None):
     """Delete library entry + file. Never touches jobs/applications."""
+    if _use_supabase(user_id):
+        return delete_supabase_generated_resume(user_id, resume_id)
     con = sqlite3.connect(db_path, timeout=30.0)
     try:
         con.execute("""CREATE TABLE IF NOT EXISTS generated_resumes(

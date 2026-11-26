@@ -599,7 +599,7 @@ div[data-testid="stFileUploaderDropzone"] button[kind="borderlessIcon"]:not([ari
 }
 
 /* Spacious form fields & elements */
-.st-key-onboard_panel div[data-testid="stVerticalBlock"] {
+.st-key-onboard_panel:not(:has(.google-auth-header)) div[data-testid="stVerticalBlock"] {
     gap: 14px !important;
 }
 .st-key-onboard_step_body div[data-testid="stTextInput"],
@@ -846,7 +846,7 @@ div[data-testid="stFileUploaderDropzone"] button[kind="borderlessIcon"]:not([ari
     }
 
     /* Card/step container: naturally sized, no horizontal/nested scroll */
-    .st-key-onboard_panel {
+    .st-key-onboard_panel:not(:has(.google-auth-header)) {
         height: auto !important;
         max-height: none !important;
         overflow: visible !important;
@@ -1174,7 +1174,7 @@ div[data-testid="stFileUploaderDropzone"] button[kind="borderlessIcon"]:not([ari
     .st-key-btn_onboard_launch button,
     .st-key-btn_onboard_manual button,
     .st-key-btn_confirm_go button,
-    .st-key-onboard_panel div[data-testid="stButton"] button[kind="primary"] {
+    .st-key-onboard_panel:not(:has(.google-auth-header)) div[data-testid="stButton"] button[kind="primary"] {
         width: 100% !important;
         min-height: 42px !important;
         height: auto !important;
@@ -1211,7 +1211,7 @@ div[data-testid="stFileUploaderDropzone"] button[kind="borderlessIcon"]:not([ari
         padding-left: 10px !important;
         padding-right: 10px !important;
     }
-    .st-key-onboard_panel {
+    .st-key-onboard_panel:not(:has(.google-auth-header)) {
         padding: 14px 12px 36px 12px !important;
         border-radius: 10px !important;
     }
@@ -2317,5 +2317,45 @@ div[data-testid="stDataEditor"] div[data-testid="stElementToolbarButtonContainer
     visibility: visible !important;
     display: flex !important;
     pointer-events: auto !important;
+}
+
+/* ==========================================================================
+   Link Review Cards (Native Streamlit Widget Containers)
+   ========================================================================== */
+[class*="st-key-link_card_"] {
+    background: #131c2e;
+    border: 1px solid #304758 !important; /* override default Streamlit container border */
+    border-radius: 10px !important;
+    padding: 12px 14px !important;
+    margin-bottom: 10px !important;
+    min-width: 0;
+}
+
+[class*="st-key-link_card_"] div[data-testid="stColumn"] {
+    min-width: 0 !important;
+}
+
+[class*="st-key-link_card_"] div[data-testid="stButton"] button,
+[class*="st-key-link_card_"] div[data-testid="stLinkButton"] a {
+    min-height: 38px;
+}
+
+[class*="st-key-link_card_"] div[data-testid="stLinkButton"] a:focus-visible {
+    outline: 2px solid #10b981 !important;
+    outline-offset: 2px !important;
+}
+
+@media (max-width: 640px) {
+    [class*="st-key-link_card_"] div[data-testid="stButton"] button,
+    [class*="st-key-link_card_"] div[data-testid="stLinkButton"] a {
+        min-height: 44px;
+    }
+    [class*="st-key-link_card_"] div[data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap;
+    }
+    [class*="st-key-link_card_"] div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {
+        flex: 1 1 100% !important;
+        min-width: 0 !important;
+    }
 }
 
